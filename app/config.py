@@ -31,7 +31,7 @@ try:
 
         # Google Gemini Configuration
         GEMINI_API_KEY: str = ""
-        GEMINI_MODEL: str = "gemini-3.8-flash"
+        GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 
         # OpenAI ChatGPT Configuration
         OPENAI_API_KEY: str = ""
@@ -82,7 +82,7 @@ except ImportError:
         LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 
         GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
-        GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+        GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
         OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
         OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")

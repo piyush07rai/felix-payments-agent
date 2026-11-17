@@ -606,7 +606,7 @@ async def get_overview_analytics():
 
 class ModelConfigRequest(BaseModel):
     provider: Optional[str] = Field(None, description="'gemini', 'openai', or 'fallback'")
-    model: Optional[str] = Field(None, description="Model identifier (e.g. gemini-3.8-flash, gpt-4o-mini)")
+    model: Optional[str] = Field(None, description="Model identifier (e.g. gemini-3.5-flash-lite, gpt-4o-mini)")
     enable_failover: Optional[bool] = Field(None, description="Enable automatic failover across providers")
 
 
@@ -630,8 +630,8 @@ async def get_agent_model():
             {
                 "id": "gemini",
                 "name": "Google Gemini",
-                "default_model": "gemini-3.8-flash",
-                "models": ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-pro"]
+                "default_model": "gemini-3.5-flash-lite",
+                "models": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-pro"]
             },
             {
                 "id": "openai",

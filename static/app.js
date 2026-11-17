@@ -127,7 +127,7 @@ function initModelVersioning() {
       const p = providerSelect.value;
       if (p === "gemini") {
         if (!modelInput.value || modelInput.value.includes("gpt") || modelInput.value.includes("local")) {
-          modelInput.value = "gemini-3.8-flash";
+          modelInput.value = "gemini-3.5-flash-lite";
         }
       } else if (p === "openai") {
         if (!modelInput.value || modelInput.value.includes("gemini") || modelInput.value.includes("local")) {
