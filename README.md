@@ -205,6 +205,34 @@ flowchart TD
 
 ---
 
+## 🚇 Transit module (SMRC NCMC)
+
+Felix Transit extends the core Felix engine to diagnose NCMC (RuPay transit card) gate failures for SMRC metro alongside the existing payments decline module.
+
+### Pages & Stakeholders
+
+| Page | Primary Stakeholder | Purpose |
+| :--- | :--- | :--- |
+| **Ops** | SMRC Metro Ops & AFC Engineering | Live NCMC vs other-media KPIs, per-gate health table (red-shaded above 2x fleet), firmware decline chart, automated anomaly alerts (`>= 3x` fleet), and governed vendor defect tickets. |
+| **Station** | Metro Counter & Gate Staff | Rule-based 4-character card lookup (`diagnose_card`), plain-language verdict, bilingual English/Hindi commuter scripts, escalation contacts/SLAs, and approval-locked counter actions. |
+| **Assistant** | Metro Commuters | Mobile-style chat in English, Hindi, or Hinglish using only 3 scoped tools (`get_card_status`, `lookup_decline_code`, `raise_case` — no SQL tools exposed). |
+| **Banks** | Issuer Bank Partners & SMRC Ops | Own-cards-only NCMC issuer scorecard (never reveals other named banks' figures) vs all-bank benchmarks, plus single-batch AI/keyword complaint routing across 90 complaints. |
+| **MD scorecard** | SMRC Managing Director & Board | Standalone A4-printable weekly NCMC scorecard (`/transit/scorecard` & `/api/transit/scorecard`) tracking North Star share (`12.3%` baseline -> `15%` -> `30%`), `GO`/`HOLD` `95%` campaign gate, top 3 failure modes, complaints, and open approval proposals. |
+
+### Switching AI Models
+
+- Use the header **Provider** and **Model** selector (or `POST /api/config/model`) to switch across **Google Gemini** (`gemini-3.5-flash-lite`, default), **OpenAI ChatGPT** (`gpt-4o-mini`), **Claude Opus 5.5 (Anthropic)** (`claude-opus-5-5`, enabled once `ANTHROPIC_API_KEY` is set in `.env` / Render), or the deterministic offline SQL engine (`fallback`).
+- Automatic failover follows: selected provider -> `gemini -> openai -> anthropic -> deterministic fallback`, skipping providers without keys.
+
+### Safety Model & Synthetic-Data Caveat
+
+- **Deterministic Numbers**: All metrics, rates, quantiles, and scorecards are computed in SQL/Python over SQLite (`gate_transactions`, `complaints`, `decline_codes`); LLMs only explain, classify, and draft text.
+- **Human Approval Lock**: Every vendor ticket, counter action, and remediation recommendation is stored in `app/security/approval.py` (`action_proposals`) with `status = PENDING_HUMAN_APPROVAL` and `execution_locked = true`. Nothing executes in production automatically.
+- **Zero-PII Privacy Vault**: `card_ref` is on the SQL deny-list and is tokenized to `{{CARD_REF_n}}` via `app/privacy.py` before any text reaches an LLM, then rehydrated for authorized UI display.
+- **Synthetic Sample Data**: The SMRC dataset (`data/raw/SMRC_Case_Study_Dataset.xlsx`, 3–9 Aug 2026) and escalation contacts (`data/contacts.json`) are synthetic sample data for demonstration; recommendations are advisory only.
+
+---
+
 ## 📄 License
 
 Distributed under the Apache 2.0 License. Built for real-world payment operations and practical AI incident triage.
