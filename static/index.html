@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Felix — Transit Decline Analyst (SMRC NCMC)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=transit10">
+  <link rel="stylesheet" href="/static/styles.css?v=transit11">
   <!-- Chart.js for data visualization -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -300,25 +300,15 @@
           </div>
         </div>
 
-        <!-- 7. Complaint Types by Keyword Count (Graph + Table) -->
-        <div id="overview-complaints-section" class="charts-grid" style="display: none;">
+        <!-- 7. Complaint Types by Keyword Count (Dynamic Horizontal Bar Graph, Highest at Top) -->
+        <div id="overview-complaints-section" style="display: none; margin-bottom: 24px;">
           <div class="chart-card">
             <div class="chart-header">
               <h3 class="chart-title">7. Complaint Types by Keyword Count</h3>
-              <span class="chart-badge" id="overview-complaints-total-badge">Commuter Complaints</span>
+              <span class="chart-badge" id="overview-complaints-total-badge">Highest at Top</span>
             </div>
-            <div class="chart-container">
+            <div class="chart-container" style="height: 310px;">
               <canvas id="chart-complaints-by-keyword"></canvas>
-            </div>
-          </div>
-
-          <div class="chart-card">
-            <div class="chart-header">
-              <h3 class="chart-title">8. Top Matched Complaint Keywords</h3>
-              <span class="chart-badge">Highest at Top</span>
-            </div>
-            <div class="chart-container">
-              <canvas id="chart-top-complaint-keywords"></canvas>
             </div>
           </div>
         </div>
@@ -1812,6 +1802,6 @@ Loading logs...
     </div>
   </div>
 
-  <script src="/static/app.js?v=transit10"></script>
+  <script src="/static/app.js?v=transit11"></script>
 </body>
 </html>

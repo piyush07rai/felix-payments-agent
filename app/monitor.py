@@ -876,43 +876,13 @@ def overview_transit_analytics() -> Dict[str, Any]:
                 "top_keywords": top_kws,
             })
 
-        top_complaint_keywords_raw: List[Dict[str, Any]] = []
-        for theme, kw_counter in kw_hits_by_theme.items():
-            for kw, k_cnt in kw_counter.items():
-                top_complaint_keywords_raw.append({
-                    "keyword": kw,
-                    "count": int(k_cnt),
-                    "theme": theme,
-                    "label": THEME_LABELS.get(theme, theme),
-                    "owner": THEME_OWNER_MAP.get(theme, "SMRC customer care"),
-                })
-        top_complaint_keywords = sorted(
-            top_complaint_keywords_raw,
-            key=lambda x: (-x["count"], x["keyword"]),
-        )[:12]
-
     cleaning_stats = None
     raw_meta = get_metadata("transit_cleaning_stats")
     if raw_meta:
         try:
             cleaning_stats = json.loads(raw_meta)
         except Exception:
-                top_complaint_keywords_raw: List[Dict[str, Any]] = []
-        for theme, kw_counter in kw_hits_by_theme.items():
-            for kw, k_cnt in kw_counter.items():
-                top_complaint_keywords_raw.append({
-                    "keyword": kw,
-                    "count": int(k_cnt),
-                    "theme": theme,
-                    "label": THEME_LABELS.get(theme, theme),
-                    "owner": THEME_OWNER_MAP.get(theme, "SMRC customer care"),
-                })
-        top_complaint_keywords = sorted(
-            top_complaint_keywords_raw,
-            key=lambda x: (-x["count"], x["keyword"]),
-        )[:12]
-
-    cleaning_stats = None
+            cleaning_stats = None
 
     return {
         "dataset_loaded": True,
@@ -954,6 +924,5 @@ def overview_transit_analytics() -> Dict[str, Any]:
             },
             "hourly_decline_all_vs_ncmc": hourly_decline_all_vs_ncmc,
             "complaints_by_keyword": complaints_by_keyword,
-            "top_complaint_keywords": top_complaint_keywords,
         },
     }

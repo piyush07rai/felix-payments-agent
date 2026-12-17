@@ -11,7 +11,6 @@ let chartFirmwareTimeout = null;
 let chartInsuffTopupBal = null;
 let chartHourlyAllVsNcmc = null;
 let chartComplaintsByKeyword = null;
-let chartTopComplaintKeywords = null;
 let chartOpsFirmware = null;
 let chartOpsTrend = null;
 let chartBankCodes = null;
@@ -428,10 +427,10 @@ async function fetchDataStatusAndAnalytics() {
       if (chartsGrid) chartsGrid.style.display = "grid";
       if (complaintsSection) {
         const hasComplaints = data.charts && Array.isArray(data.charts.complaints_by_keyword) && data.charts.complaints_by_keyword.length > 0;
-        complaintsSection.style.display = hasComplaints ? "grid" : "none";
+        complaintsSection.style.display = hasComplaints ? "block" : "none";
       }
       if (complaintsTotalBadge && data.metrics && data.metrics.complaints_count !== undefined) {
-        complaintsTotalBadge.textContent = `${data.metrics.complaints_count} Complaints`;
+        complaintsTotalBadge.textContent = `Highest at Top · ${data.metrics.complaints_count} Complaints`;
       }
       if (investWarning) investWarning.style.display = "none";
 
@@ -929,20 +928,30 @@ function renderCharts(chartsData) {
     });
   }
 
-  // 7. Complaint Types by Keyword Count (sorted dynamically: highest at top)
+  // 7. Complaint Types by Keyword Count (dynamic horizontal bar graph, highest at top)
   const compRows = (chartsData.complaints_by_keyword || []).slice().sort((a, b) => b.count - a.count);
   const compCtx = document.getElementById("chart-complaints-by-keyword");
   if (compCtx && compRows.length) {
     if (chartComplaintsByKeyword) chartComplaintsByKeyword.destroy();
-    const palette = ["#2563eb", "#0ea5e9", "#f59e0b", "#dc2626", "#7c3aed", "#10b981", "#64748b"];
+    const themeColors = {
+      top_up_not_reflected: "#2563eb",
+      first_use_not_activated: "#f59e0b",
+      card_not_read: "#dc2626",
+      qr_or_token: "#0ea5e9",
+      staff_awareness: "#7c3aed",
+      refund_or_double_deduction: "#ec4899",
+      non_gate_feature_request: "#64748b",
+      positive_feedback: "#10b981",
+      other: "#94a3b8",
+    };
     chartComplaintsByKeyword = new Chart(compCtx, {
       type: "bar",
       data: {
-        labels: compRows.map((d) => d.label || d.theme),
+        labels: compRows.map((d) => `${d.label || d.theme} (${d.count})`),
         datasets: [{
           label: "Complaints",
           data: compRows.map((d) => d.count),
-          backgroundColor: compRows.map((_, i) => palette[i % palette.length]),
+          backgroundColor: compRows.map((d) => themeColors[d.theme] || "#3b82f6"),
           borderRadius: 5,
         }],
       },
@@ -956,57 +965,8 @@ function renderCharts(chartsData) {
             callbacks: {
               label: (ctx) => {
                 const row = compRows[ctx.dataIndex];
-                const topKws = (row.top_keywords || []).slice(0, 3).map((k) => `${k.keyword} (${k.count})`).join(", ");
-                return `${row.count} complaints (${row.share_pct}%)${topKws ? ` · Keywords: ${topKws}` : ""}`;
-              },
-            },
-          },
-        },
-        scales: {
-          x: { beginAtZero: true, ticks: { precision: 0 } },
-        },
-      },
-    });
-  }
-
-  // 8. Top Matched Complaint Keywords (horizontal bar graph, dynamically sorted highest at top)
-  const kwRows = (chartsData.top_complaint_keywords || []).slice().sort((a, b) => b.count - a.count);
-  const kwCtx = document.getElementById("chart-top-complaint-keywords");
-  if (kwCtx && kwRows.length) {
-    if (chartTopComplaintKeywords) chartTopComplaintKeywords.destroy();
-    const themeColors = {
-      top_up_not_reflected: "#2563eb",
-      first_use_not_activated: "#f59e0b",
-      card_not_read: "#dc2626",
-      qr_or_token: "#0ea5e9",
-      staff_awareness: "#7c3aed",
-      refund_or_double_deduction: "#ec4899",
-      non_gate_feature_request: "#64748b",
-      positive_feedback: "#10b981",
-      other: "#94a3b8",
-    };
-    chartTopComplaintKeywords = new Chart(kwCtx, {
-      type: "bar",
-      data: {
-        labels: kwRows.map((d) => `${d.keyword} (${d.label || d.theme})`),
-        datasets: [{
-          label: "Keyword Matches",
-          data: kwRows.map((d) => d.count),
-          backgroundColor: kwRows.map((d) => themeColors[d.theme] || "#3b82f6"),
-          borderRadius: 5,
-        }],
-      },
-      options: {
-        indexAxis: "y",
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            callbacks: {
-              label: (ctx) => {
-                const row = kwRows[ctx.dataIndex];
-                return `"${row.keyword}": ${row.count} complaint hits · ${row.label || row.theme} (${row.owner})`;
+                const topKws = (row.top_keywords || []).slice(0, 4).map((k) => `${k.keyword} (${k.count})`).join(", ");
+                return `${row.count} complaints (${row.share_pct}%) · Owner: ${row.owner}${topKws ? ` · Top keywords: ${topKws}` : ""}`;
               },
             },
           },
@@ -1027,7 +987,6 @@ function destroyCharts() {
   if (chartInsuffTopupBal) { chartInsuffTopupBal.destroy(); chartInsuffTopupBal = null; }
   if (chartHourlyAllVsNcmc) { chartHourlyAllVsNcmc.destroy(); chartHourlyAllVsNcmc = null; }
   if (chartComplaintsByKeyword) { chartComplaintsByKeyword.destroy(); chartComplaintsByKeyword = null; }
-  if (chartTopComplaintKeywords) { chartTopComplaintKeywords.destroy(); chartTopComplaintKeywords = null; }
 }
 
 function resizeCharts() {
@@ -1038,7 +997,6 @@ function resizeCharts() {
   if (chartInsuffTopupBal) chartInsuffTopupBal.resize();
   if (chartHourlyAllVsNcmc) chartHourlyAllVsNcmc.resize();
   if (chartComplaintsByKeyword) chartComplaintsByKeyword.resize();
-  if (chartTopComplaintKeywords) chartTopComplaintKeywords.resize();
 }
 
 /**
