@@ -1,20 +1,24 @@
 /**
- * Payments Decline Analyst Agent - Complete Frontend Dashboard Controller
- * Connects to actual backend APIs and renders live Chart.js visualizations.
+ * Felix Transit Decline Analyst - Frontend Dashboard Controller
+ * Connects to backend APIs and renders live Chart.js visualizations.
  */
 
 // Global Chart Instances to prevent canvas collision
-let chartApprovalTime = null;
-let chartResponseCodes = null;
-let chartNetwork = null;
-let chartChannel = null;
+let chartMediaDecline = null;
+let chartDeclinesByCode = null;
+let chartFirstTapSvcBank = null;
+let chartFirmwareTimeout = null;
+let chartInsuffTopupBal = null;
+let chartHourlyAllVsNcmc = null;
 let chartOpsFirmware = null;
+let chartOpsTrend = null;
 let chartBankCodes = null;
 
 // Global state
 let currentFindings = [];
 let totalActivityCount = 0;
 let currentActiveRole = "admin";
+let transitMetadataLoaded = false;
 
 document.addEventListener("DOMContentLoaded", () => {
   initNavigation();
@@ -26,6 +30,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initIntegrationsDashboard();
   initRoleSwitcher();
   initActionApprovalFramework();
+  initTransitMetadata();
   initOpsDashboard();
   initStationDesk();
   initCommuterAssistant();
@@ -90,18 +95,18 @@ function initNavigation() {
       }
       // If switching to MD scorecard, reload embedded standalone page
       if (targetTab === "md-scorecard") {
-        const iframe = document.getElementById("md-scorecard-iframe");
-        if (iframe) iframe.src = `/transit/scorecard?_=${Date.now()}`;
+        reloadMdScorecard();
       }
     });
   });
 
   const mdRefreshBtn = document.getElementById("md-scorecard-refresh-btn");
+  const mdWeekSelect = document.getElementById("md-scorecard-week-select");
   if (mdRefreshBtn) {
-    mdRefreshBtn.addEventListener("click", () => {
-      const iframe = document.getElementById("md-scorecard-iframe");
-      if (iframe) iframe.src = `/transit/scorecard?_=${Date.now()}`;
-    });
+    mdRefreshBtn.addEventListener("click", reloadMdScorecard);
+  }
+  if (mdWeekSelect) {
+    mdWeekSelect.addEventListener("change", reloadMdScorecard);
   }
 
   // "Go to AI Investigation" shortcut button from Findings empty state
@@ -373,19 +378,21 @@ async function fetchSystemStatus() {
 }
 
 /**
- * Fetch data status and actual transaction analytics for Overview.
+ * Fetch data status and actual transit analytics for Overview.
  */
 async function fetchDataStatusAndAnalytics() {
   const dataBadge = document.getElementById("data-status-badge");
   const dataText = document.getElementById("data-status-text");
   const noDataNotice = document.getElementById("overview-no-data-notice");
+  const cleaningBanner = document.getElementById("overview-cleaning-banner");
+  const cleaningText = document.getElementById("overview-cleaning-text");
+  const dateRangeBadge = document.getElementById("overview-date-range-badge");
   const metricsGrid = document.getElementById("overview-metrics-grid");
   const chartsGrid = document.getElementById("overview-charts-grid");
   const investWarning = document.getElementById("investigation-no-data-banner");
   const chatInput = document.getElementById("chat-input");
   const chatSubmitBtn = document.getElementById("chat-submit-btn");
   const autonomousBtn = document.getElementById("run-autonomous-btn");
-  const clearBtn = document.getElementById("clear-db-btn");
 
   try {
     const response = await fetch("/api/analytics/overview");
@@ -393,46 +400,75 @@ async function fetchDataStatusAndAnalytics() {
     const data = await response.json();
 
     const dot = dataBadge.querySelector(".status-dot");
+    const tapCount = data.gate_transaction_count || data.transaction_count || 0;
 
-    if (data.dataset_loaded && data.transaction_count > 0) {
+    if (data.dataset_loaded && tapCount > 0) {
       // Data is present
       dot.className = "status-dot active";
-      dataText.textContent = `Data: ${data.transaction_count.toLocaleString()} Loaded`;
+      dataText.textContent = `Transit: ${tapCount.toLocaleString()} Taps`;
 
       if (noDataNotice) noDataNotice.style.display = "none";
       if (metricsGrid) metricsGrid.style.display = "grid";
       if (chartsGrid) chartsGrid.style.display = "grid";
       if (investWarning) investWarning.style.display = "none";
-      if (clearBtn) clearBtn.style.display = "inline-flex";
 
       // Unlock investigation inputs
       if (chatInput) chatInput.disabled = false;
       if (chatSubmitBtn) chatSubmitBtn.disabled = false;
       if (autonomousBtn) autonomousBtn.disabled = false;
 
-      // Update KPI Cards with actual metrics
+      // Update Transit KPI Cards and Cleaning Summary
       if (data.metrics) {
-        document.getElementById("kpi-total-txns").textContent = data.metrics.total_transactions.toLocaleString();
-        document.getElementById("kpi-approval-rate").textContent = `${data.metrics.approval_rate}%`;
-        document.getElementById("kpi-decline-rate").textContent = `${data.metrics.decline_rate}%`;
-        document.getElementById("kpi-technical-rate").textContent = `${data.metrics.technical_failure_rate}%`;
-        document.getElementById("kpi-business-rate").textContent = `${data.metrics.business_decline_rate}%`;
+        const m = data.metrics;
+        const setEl = (id, val) => {
+          const el = document.getElementById(id);
+          if (el) el.textContent = val;
+        };
+
+        setEl("kpi-total-taps", (m.total_taps || 0).toLocaleString());
+        setEl("kpi-total-taps-sub", `${m.stations_count || 0} stations · ${m.gates_count || 0} gates`);
+        setEl("kpi-success-rate", `${m.overall_success_rate}%`);
+        setEl("kpi-success-sub", `${(m.overall_success_count || 0).toLocaleString()} successful taps`);
+        setEl("kpi-decline-rate", `${m.overall_decline_rate}%`);
+        setEl("kpi-decline-sub", `${(m.overall_decline_count || 0).toLocaleString()} declined taps`);
+        setEl("kpi-ncmc-decline-rate", `${m.ncmc_decline_rate}%`);
+        setEl("kpi-ncmc-decline-sub", `${(m.ncmc_declines || 0).toLocaleString()} / ${(m.ncmc_taps || 0).toLocaleString()} NCMC taps`);
+        setEl("kpi-other-decline-rate", `${m.other_media_decline_rate}%`);
+        setEl("kpi-other-decline-sub", `${(m.other_media_declines || 0).toLocaleString()} / ${(m.other_media_taps || 0).toLocaleString()} non-NCMC taps`);
+
+        if (cleaningBanner && cleaningText) {
+          cleaningBanner.style.display = "flex";
+          const cs = m.cleaning_summary;
+          if (cs && cs.rows_read) {
+            cleaningText.textContent =
+              `Cleaned ${cs.filename || "SMRC workbook"}: ${cs.gate_rows_loaded.toLocaleString()} unique taps ` +
+              `(${cs.duplicates_dropped} duplicates dropped, ${cs.media_type_normalized} NCMC variants merged, ` +
+              `${cs.slash_dates_parsed} slash dates parsed, ${cs.vendor_backfilled} vendors backfilled).`;
+          } else {
+            cleaningText.textContent =
+              `Active transit dataset: ${m.total_taps.toLocaleString()} cleaned taps across NCMC, QR (App), SMRC Card, and Token.`;
+          }
+        }
+
+        if (dateRangeBadge && m.date_range && m.date_range.start && m.date_range.end) {
+          dateRangeBadge.textContent = `${m.date_range.start.slice(0, 10)} to ${m.date_range.end.slice(0, 10)}`;
+        }
       }
 
-      // Render actual charts
+      // Render 6 transit charts
       if (data.charts) {
         renderCharts(data.charts);
       }
     } else {
       // Data is missing
       dot.className = "status-dot neutral";
-      dataText.textContent = "Data: No Dataset";
+      dataText.textContent = "Transit: No Dataset";
 
       if (noDataNotice) noDataNotice.style.display = "block";
+      if (cleaningBanner) cleaningBanner.style.display = "none";
       if (metricsGrid) metricsGrid.style.display = "none";
       if (chartsGrid) chartsGrid.style.display = "none";
       if (investWarning) investWarning.style.display = "flex";
-      if (clearBtn) clearBtn.style.display = "none";
 
       // Lock investigation inputs
       if (chatInput) chatInput.disabled = true;
@@ -443,7 +479,7 @@ async function fetchDataStatusAndAnalytics() {
     }
   } catch (err) {
     console.warn("Could not retrieve overview analytics:", err);
-    dataText.textContent = "Data: Status Error";
+    dataText.textContent = "Transit: Status Error";
   }
 }
 
@@ -615,178 +651,307 @@ function renderEvaluationResults(evalData) {
 }
 
 /**
- * Render Chart.js charts using actual aggregated backend analytics.
+ * Render the 6 Transit Overview Chart.js visualizations using cleaned backend aggregations.
  */
 function renderCharts(chartsData) {
-  // 1. Approval Rate Over Time
-  const timeCtx = document.getElementById("chart-approval-time");
-  if (timeCtx && chartsData.approval_over_time) {
-    if (chartApprovalTime) chartApprovalTime.destroy();
+  if (!chartsData || typeof Chart === "undefined") return;
 
-    const labels = chartsData.approval_over_time.map(d => d.time_bucket.replace("T", " "));
-    const values = chartsData.approval_over_time.map(d => d.approval_rate);
-
-    chartApprovalTime = new Chart(timeCtx, {
-      type: "line",
+  // 1. Decline Rate by Media Type (NCMC, QR (App), SMRC Card, Token)
+  const mediaCtx = document.getElementById("chart-media-decline-rate");
+  if (mediaCtx && chartsData.decline_by_media) {
+    if (chartMediaDecline) chartMediaDecline.destroy();
+    const rows = chartsData.decline_by_media;
+    chartMediaDecline = new Chart(mediaCtx, {
+      type: "bar",
       data: {
-        labels: labels,
+        labels: rows.map((d) => d.media_type),
         datasets: [{
-          label: "Approval Rate (%)",
-          data: values,
-          borderColor: "#2563eb",
-          backgroundColor: "rgba(37, 99, 235, 0.08)",
-          fill: true,
-          tension: 0.25,
-          borderWidth: 2,
-          pointRadius: 3,
-        }]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
-        scales: {
-          y: { min: 0, max: 100, ticks: { callback: v => v + "%" } }
-        }
-      }
-    });
-  }
-
-  // 2. Response-Code Distribution
-  const codeCtx = document.getElementById("chart-response-codes");
-  if (codeCtx && chartsData.response_code_distribution) {
-    if (chartResponseCodes) chartResponseCodes.destroy();
-
-    const labels = chartsData.response_code_distribution.map(d => `Code ${d.response_code}`);
-    const counts = chartsData.response_code_distribution.map(d => d.count);
-
-    chartResponseCodes = new Chart(codeCtx, {
-      type: "doughnut",
-      data: {
-        labels: labels,
-        datasets: [{
-          data: counts,
-          backgroundColor: [
-            "#16a34a", // 00 Approved (green)
-            "#d97706", // 05 Do Not Honor (orange)
-            "#0284c7", // 51 Insufficient funds (blue)
-            "#dc2626", // 91 Timeout (red)
-            "#9333ea", // 96 Malfunction (purple)
-            "#64748b", "#cbd5e1", "#475569"
-          ]
-        }]
+          label: "Decline Rate (%)",
+          data: rows.map((d) => d.decline_rate),
+          backgroundColor: rows.map((d) => (d.media_type === "NCMC" ? "#dc2626" : "#3b82f6")),
+          borderRadius: 6,
+        }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
-          legend: { position: "right", labels: { boxWidth: 12, font: { size: 11 } } }
-        }
-      }
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = rows[ctx.dataIndex];
+                return `Decline Rate: ${row.decline_rate}% (${row.declines} / ${row.taps} taps)`;
+              },
+            },
+          },
+        },
+        scales: {
+          y: { beginAtZero: true, ticks: { callback: (v) => `${v}%` } },
+        },
+      },
     });
   }
 
-  // 3. Approval Rate by Network
-  const netCtx = document.getElementById("chart-approval-network");
-  if (netCtx && chartsData.approval_by_network) {
-    if (chartNetwork) chartNetwork.destroy();
-
-    const labels = chartsData.approval_by_network.map(d => d.network);
-    const rates = chartsData.approval_by_network.map(d => d.approval_rate);
-
-    chartNetwork = new Chart(netCtx, {
+  // 2. Declines by Code (Count)
+  const codeCtx = document.getElementById("chart-declines-by-code");
+  if (codeCtx && chartsData.declines_by_code) {
+    if (chartDeclinesByCode) chartDeclinesByCode.destroy();
+    const rows = chartsData.declines_by_code;
+    const ncmcCodes = new Set(["INSUFF_OFFLINE_BAL", "SVC_NOT_CREATED", "READ_TIMEOUT", "CARD_BLOCKED"]);
+    chartDeclinesByCode = new Chart(codeCtx, {
       type: "bar",
       data: {
-        labels: labels,
+        labels: rows.map((d) => d.decline_code),
         datasets: [{
-          label: "Approval Rate (%)",
-          data: rates,
-          backgroundColor: "#3b82f6",
-          borderRadius: 4
-        }]
+          label: "Decline Count",
+          data: rows.map((d) => d.count),
+          backgroundColor: rows.map((d) => (ncmcCodes.has(d.decline_code) ? "#f97316" : "#64748b")),
+          borderRadius: 5,
+        }],
+      },
+      options: {
+        indexAxis: "y",
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = rows[ctx.dataIndex];
+                return `${row.count} declines (${row.share_of_declines_pct}%) · Owner: ${row.owner}`;
+              },
+            },
+          },
+        },
+        scales: {
+          x: { beginAtZero: true, ticks: { precision: 0 } },
+        },
+      },
+    });
+  }
+
+  // 3. First-Tap SVC_NOT_CREATED Rate by Issuer Bank
+  const bankCtx = document.getElementById("chart-first-tap-svc-bank");
+  if (bankCtx && chartsData.first_tap_svc_by_bank) {
+    if (chartFirstTapSvcBank) chartFirstTapSvcBank.destroy();
+    const rows = chartsData.first_tap_svc_by_bank;
+    chartFirstTapSvcBank = new Chart(bankCtx, {
+      type: "bar",
+      data: {
+        labels: rows.map((d) => d.issuer_bank),
+        datasets: [{
+          label: "First-Tap SVC_NOT_CREATED Rate (%)",
+          data: rows.map((d) => d.rate),
+          backgroundColor: rows.map((d) => (d.rate >= 20 ? "#dc2626" : "#0ea5e9")),
+          borderRadius: 6,
+        }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = rows[ctx.dataIndex];
+                return `SVC_NOT_CREATED: ${row.rate}% (${row.svc_not_created} / ${row.taps} first taps)`;
+              },
+            },
+          },
+        },
         scales: {
-          y: { min: 0, max: 100, ticks: { callback: v => v + "%" } }
-        }
-      }
+          y: { beginAtZero: true, max: 100, ticks: { callback: (v) => `${v}%` } },
+        },
+      },
     });
   }
 
-  // 4. Approval Rate by Channel
-  const chanCtx = document.getElementById("chart-approval-channel");
-  if (chanCtx && chartsData.approval_by_channel) {
-    if (chartChannel) chartChannel.destroy();
-
-    const labels = chartsData.approval_by_channel.map(d => d.channel);
-    const rates = chartsData.approval_by_channel.map(d => d.approval_rate);
-
-    chartChannel = new Chart(chanCtx, {
+  // 4. NCMC READ_TIMEOUT Rate by Gate Firmware
+  const fwCtx = document.getElementById("chart-ncmc-timeout-firmware");
+  if (fwCtx && chartsData.ncmc_read_timeout_by_firmware) {
+    if (chartFirmwareTimeout) chartFirmwareTimeout.destroy();
+    const rows = chartsData.ncmc_read_timeout_by_firmware;
+    chartFirmwareTimeout = new Chart(fwCtx, {
       type: "bar",
       data: {
-        labels: labels,
+        labels: rows.map((d) => `${d.gate_firmware} (${d.gate_vendor})`),
         datasets: [{
-          label: "Approval Rate (%)",
-          data: rates,
-          backgroundColor: "#0ea5e9",
-          borderRadius: 4
-        }]
+          label: "NCMC READ_TIMEOUT Rate (%)",
+          data: rows.map((d) => d.rate),
+          backgroundColor: rows.map((d) => (d.rate >= 5 ? "#dc2626" : "#10b981")),
+          borderRadius: 6,
+        }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = rows[ctx.dataIndex];
+                return `READ_TIMEOUT: ${row.rate}% (${row.read_timeouts} / ${row.taps} NCMC taps)`;
+              },
+            },
+          },
+        },
         scales: {
-          y: { min: 0, max: 100, ticks: { callback: v => v + "%" } }
-        }
-      }
+          y: { beginAtZero: true, ticks: { callback: (v) => `${v}%` } },
+        },
+      },
+    });
+  }
+
+  // 5. INSUFF_OFFLINE_BAL Rate: Top-Up Pending × Balance
+  const topupCtx = document.getElementById("chart-insuff-topup-balance");
+  if (topupCtx && chartsData.insuff_bal_topup_by_balance) {
+    if (chartInsuffTopupBal) chartInsuffTopupBal.destroy();
+    const matrix = chartsData.insuff_bal_topup_by_balance;
+    const labels = matrix.balance_buckets || ["Balance < Fare", "Balance >= Fare"];
+    const seriesList = matrix.series || [];
+    const palette = ["#dc2626", "#f59e0b"];
+
+    chartInsuffTopupBal = new Chart(topupCtx, {
+      type: "bar",
+      data: {
+        labels: labels,
+        datasets: seriesList.map((s, idx) => ({
+          label: s.label,
+          data: (s.points || []).map((p) => p.rate),
+          backgroundColor: palette[idx % palette.length],
+          borderRadius: 5,
+          _points: s.points || [],
+        })),
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { position: "top", labels: { boxWidth: 12, font: { size: 11 } } },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const pt = ctx.dataset._points && ctx.dataset._points[ctx.dataIndex];
+                if (!pt) return `${ctx.dataset.label}: ${ctx.parsed.y}%`;
+                return `${ctx.dataset.label}: ${pt.rate}% (${pt.insuff_declines} / ${pt.taps} NCMC taps)`;
+              },
+            },
+          },
+        },
+        scales: {
+          y: { beginAtZero: true, max: 100, ticks: { callback: (v) => `${v}%` } },
+        },
+      },
+    });
+  }
+
+  // 6. Decline Rate by Hour (All Media vs NCMC)
+  const hrCtx = document.getElementById("chart-hourly-all-vs-ncmc");
+  if (hrCtx && chartsData.hourly_decline_all_vs_ncmc) {
+    if (chartHourlyAllVsNcmc) chartHourlyAllVsNcmc.destroy();
+    const rows = chartsData.hourly_decline_all_vs_ncmc;
+    chartHourlyAllVsNcmc = new Chart(hrCtx, {
+      type: "line",
+      data: {
+        labels: rows.map((d) => d.label),
+        datasets: [
+          {
+            label: "NCMC Decline Rate (%)",
+            data: rows.map((d) => d.ncmc_decline_rate),
+            borderColor: "#dc2626",
+            backgroundColor: "rgba(220, 38, 38, 0.08)",
+            fill: false,
+            tension: 0.25,
+            borderWidth: 2.5,
+            pointRadius: 3,
+          },
+          {
+            label: "All Media Decline Rate (%)",
+            data: rows.map((d) => d.all_decline_rate),
+            borderColor: "#2563eb",
+            backgroundColor: "rgba(37, 99, 235, 0.10)",
+            fill: true,
+            tension: 0.25,
+            borderWidth: 2,
+            pointRadius: 3,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { position: "top", labels: { boxWidth: 12, font: { size: 11 } } },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = rows[ctx.dataIndex];
+                if (ctx.datasetIndex === 0) {
+                  return `NCMC: ${row.ncmc_decline_rate}% (${row.ncmc_declines} / ${row.ncmc_taps} taps)`;
+                }
+                return `All Media: ${row.all_decline_rate}% (${row.all_declines} / ${row.all_taps} taps)`;
+              },
+            },
+          },
+        },
+        scales: {
+          y: { beginAtZero: true, ticks: { callback: (v) => `${v}%` } },
+        },
+      },
     });
   }
 }
 
 function destroyCharts() {
-  if (chartApprovalTime) { chartApprovalTime.destroy(); chartApprovalTime = null; }
-  if (chartResponseCodes) { chartResponseCodes.destroy(); chartResponseCodes = null; }
-  if (chartNetwork) { chartNetwork.destroy(); chartNetwork = null; }
-  if (chartChannel) { chartChannel.destroy(); chartChannel = null; }
+  if (chartMediaDecline) { chartMediaDecline.destroy(); chartMediaDecline = null; }
+  if (chartDeclinesByCode) { chartDeclinesByCode.destroy(); chartDeclinesByCode = null; }
+  if (chartFirstTapSvcBank) { chartFirstTapSvcBank.destroy(); chartFirstTapSvcBank = null; }
+  if (chartFirmwareTimeout) { chartFirmwareTimeout.destroy(); chartFirmwareTimeout = null; }
+  if (chartInsuffTopupBal) { chartInsuffTopupBal.destroy(); chartInsuffTopupBal = null; }
+  if (chartHourlyAllVsNcmc) { chartHourlyAllVsNcmc.destroy(); chartHourlyAllVsNcmc = null; }
 }
 
 function resizeCharts() {
-  if (chartApprovalTime) chartApprovalTime.resize();
-  if (chartResponseCodes) chartResponseCodes.resize();
-  if (chartNetwork) chartNetwork.resize();
-  if (chartChannel) chartChannel.resize();
+  if (chartMediaDecline) chartMediaDecline.resize();
+  if (chartDeclinesByCode) chartDeclinesByCode.resize();
+  if (chartFirstTapSvcBank) chartFirstTapSvcBank.resize();
+  if (chartFirmwareTimeout) chartFirmwareTimeout.resize();
+  if (chartInsuffTopupBal) chartInsuffTopupBal.resize();
+  if (chartHourlyAllVsNcmc) chartHourlyAllVsNcmc.resize();
 }
 
 /**
- * Configure file selection, drag-and-drop, and upload submission.
+ * Configure SMRC .xlsx workbook drag-and-drop, upload submission, and default dataset seeding.
  */
 function initUploadForm() {
-  const form = document.getElementById("csv-upload-form");
-  const fileInput = document.getElementById("csv-file-input");
-  const dropzone = document.getElementById("dropzone");
-  const selectedFileBadge = document.getElementById("selected-file-name");
-  const uploadBtn = document.getElementById("upload-btn");
-  const uploadBtnText = document.getElementById("upload-btn-text");
-  const replaceCheckbox = document.getElementById("replace-dataset-checkbox");
-  const modeIndicator = document.getElementById("upload-mode-indicator");
-  const successAlert = document.getElementById("upload-alert-success");
-  const successText = document.getElementById("upload-success-text");
-  const errorAlert = document.getElementById("upload-alert-error");
-  const errorSummary = document.getElementById("upload-error-summary");
-  const errorList = document.getElementById("upload-error-list");
-  const clearBtn = document.getElementById("clear-db-btn");
+  const form = document.getElementById("transit-upload-form");
+  const fileInput = document.getElementById("transit-file-input");
+  const dropzone = document.getElementById("transit-dropzone");
+  const selectedFileBadge = document.getElementById("transit-selected-file-name");
+  const uploadBtn = document.getElementById("transit-upload-btn");
+  const uploadBtnText = document.getElementById("transit-upload-btn-text");
+  const replaceCheckbox = document.getElementById("transit-replace-checkbox");
+  const modeIndicator = document.getElementById("transit-mode-indicator");
+  const successAlert = document.getElementById("transit-alert-success");
+  const successText = document.getElementById("transit-success-text");
+  const errorAlert = document.getElementById("transit-alert-error");
+  const errorSummary = document.getElementById("transit-error-summary");
+  const errorList = document.getElementById("transit-error-list");
+  const seedBtn = document.getElementById("transit-seed-btn");
+
+  if (!form || !fileInput || !dropzone) return;
 
   if (replaceCheckbox && modeIndicator) {
     replaceCheckbox.addEventListener("change", () => {
       if (replaceCheckbox.checked) {
-        modeIndicator.textContent = "Mode: Demo Reset (Purges prior transactions)";
+        modeIndicator.textContent = "Mode: Clean Replace & Normalize";
         modeIndicator.className = "upload-mode-badge badge-reset";
       } else {
-        modeIndicator.textContent = "Mode: Append-Only (Financial Integrity)";
+        modeIndicator.textContent = "Mode: Append New Taps";
         modeIndicator.className = "upload-mode-badge badge-append";
       }
     });
@@ -797,47 +962,53 @@ function initUploadForm() {
   function setSelectedFile(file) {
     if (!file) {
       selectedFile = null;
-      selectedFileBadge.style.display = "none";
-      selectedFileBadge.textContent = "";
-      uploadBtn.disabled = true;
+      if (selectedFileBadge) {
+        selectedFileBadge.style.display = "none";
+        selectedFileBadge.textContent = "";
+      }
+      if (uploadBtn) uploadBtn.disabled = true;
       return;
     }
 
-    if (!file.name.toLowerCase().endsWith(".csv")) {
-      showErrors("Invalid file type", ["Please select a file with a .csv extension."]);
+    if (!file.name.toLowerCase().endsWith(".xlsx")) {
+      showErrors("Invalid file type", ["Please select an SMRC workbook with a .xlsx extension."]);
       setSelectedFile(null);
       return;
     }
 
     selectedFile = file;
-    selectedFileBadge.style.display = "inline-flex";
-    selectedFileBadge.textContent = `${file.name} (${formatBytes(file.size)})`;
-    uploadBtn.disabled = false;
+    if (selectedFileBadge) {
+      selectedFileBadge.style.display = "inline-flex";
+      selectedFileBadge.textContent = `${file.name} (${formatBytes(file.size)})`;
+    }
+    if (uploadBtn) uploadBtn.disabled = false;
     hideAlerts();
   }
 
   function hideAlerts() {
-    successAlert.style.display = "none";
-    errorAlert.style.display = "none";
-    errorList.innerHTML = "";
+    if (successAlert) successAlert.style.display = "none";
+    if (errorAlert) errorAlert.style.display = "none";
+    if (errorList) errorList.innerHTML = "";
   }
 
   function showErrors(summary, errors) {
-    successAlert.style.display = "none";
-    errorAlert.style.display = "flex";
-    errorSummary.textContent = summary;
-    errorList.innerHTML = "";
-    (errors || []).forEach((msg) => {
-      const li = document.createElement("li");
-      li.textContent = msg;
-      errorList.appendChild(li);
-    });
+    if (successAlert) successAlert.style.display = "none";
+    if (errorAlert) errorAlert.style.display = "flex";
+    if (errorSummary) errorSummary.textContent = summary;
+    if (errorList) {
+      errorList.innerHTML = "";
+      (errors || []).forEach((msg) => {
+        const li = document.createElement("li");
+        li.textContent = msg;
+        errorList.appendChild(li);
+      });
+    }
   }
 
   function showSuccess(msg) {
-    errorAlert.style.display = "none";
-    successAlert.style.display = "flex";
-    successText.textContent = msg;
+    if (errorAlert) errorAlert.style.display = "none";
+    if (successAlert) successAlert.style.display = "flex";
+    if (successText) successText.textContent = msg;
   }
 
   fileInput.addEventListener("change", (e) => {
@@ -868,60 +1039,80 @@ function initUploadForm() {
     }
   });
 
+  async function reloadTransitViews() {
+    transitMetadataLoaded = false;
+    await Promise.all([
+      refreshAllDashboardData(),
+      initTransitMetadata(),
+    ]);
+  }
+
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!selectedFile) return;
 
     hideAlerts();
-    uploadBtn.disabled = true;
-    uploadBtnText.textContent = "Uploading & Validating...";
+    if (uploadBtn) uploadBtn.disabled = true;
+    if (uploadBtnText) uploadBtnText.textContent = "Uploading & Cleaning...";
 
     const formData = new FormData();
     formData.append("file", selectedFile);
-    const replaceParam = replaceCheckbox.checked ? "true" : "false";
+    const replaceParam = replaceCheckbox && replaceCheckbox.checked ? "true" : "false";
 
     try {
-      const response = await fetch(`/api/data/upload?replace=${replaceParam}`, {
+      const response = await fetch(`/api/transit/upload?replace=${replaceParam}`, {
         method: "POST",
         body: formData,
       });
       const result = await response.json();
 
       if (response.ok && result.success) {
-        showSuccess(result.message || `Loaded ${result.rows_loaded.toLocaleString()} transactions successfully.`);
+        const st = result.stats || {};
+        showSuccess(
+          `Loaded ${Number(st.gate_rows_loaded || 0).toLocaleString()} cleaned taps from ${result.filename} ` +
+          `(${st.duplicates_dropped || 0} duplicates dropped, ${st.media_type_normalized || 0} NCMC variants normalized, ` +
+          `${st.vendor_backfilled || 0} vendors backfilled).`
+        );
         setSelectedFile(null);
         fileInput.value = "";
-        await refreshAllDashboardData();
+        await reloadTransitViews();
       } else {
-        const errors = result.errors && result.errors.length > 0
-          ? result.errors
-          : [result.message || "An error occurred during CSV loading."];
-        showErrors(result.message || "Failed to load CSV", errors);
-        uploadBtn.disabled = false;
+        const msg = (result.detail && result.detail.message) || result.message || "Failed to ingest .xlsx workbook.";
+        showErrors("Workbook Ingestion Failed", [msg]);
+        if (uploadBtn) uploadBtn.disabled = false;
       }
     } catch (err) {
       showErrors("Network or Server Error", [err.message || "Unable to reach server."]);
-      uploadBtn.disabled = false;
+      if (uploadBtn) uploadBtn.disabled = false;
     } finally {
-      uploadBtnText.textContent = "Upload & Validate CSV";
+      if (uploadBtnText) uploadBtnText.textContent = "Upload & Clean Workbook";
     }
   });
 
-  if (clearBtn) {
-    clearBtn.addEventListener("click", async () => {
-      if (!confirm("Reset Demo Environment:\n\nAre you sure you want to clear the transaction dataset to prepare for a fresh demo presentation?")) return;
+  if (seedBtn) {
+    seedBtn.addEventListener("click", async () => {
+      hideAlerts();
+      seedBtn.disabled = true;
+      seedBtn.textContent = "Loading SMRC Dataset...";
       try {
-        const resp = await fetch("/api/data/clear", { method: "DELETE" });
+        const resp = await fetch("/api/transit/seed?replace=true", { method: "POST" });
         const data = await resp.json();
-        if (resp.ok) {
-          hideAlerts();
-          showSuccess(data.message || "Demo database reset successfully. Immutability protections re-armed for the next demo.");
-          await refreshAllDashboardData();
+        if (resp.ok && data.success) {
+          const st = data.stats || {};
+          showSuccess(
+            `Reloaded ${data.filename}: ${Number(st.gate_rows_loaded || 0).toLocaleString()} cleaned taps, ` +
+            `${st.media_type_normalized || 0} media variants normalized, ${st.duplicates_dropped || 0} duplicates dropped.`
+          );
+          await reloadTransitViews();
         } else {
-          showErrors("Reset Error", [data.detail || data.message || "Failed to reset demo database."]);
+          const msg = (data.detail && data.detail.message) || data.message || "Failed to seed SMRC workbook.";
+          showErrors("Seed Error", [msg]);
         }
       } catch (err) {
-        showErrors("Error resetting database", [err.message]);
+        showErrors("Error seeding SMRC dataset", [err.message]);
+      } finally {
+        seedBtn.disabled = false;
+        seedBtn.textContent = "Reload Default SMRC Dataset";
       }
     });
   }
@@ -940,7 +1131,7 @@ function initChatInterface() {
   const paymentsToggleBtn = document.getElementById("domain-toggle-payments");
   const transitToggleBtn = document.getElementById("domain-toggle-transit");
 
-  let activeDomain = "payments";
+  let activeDomain = "transit";
   const DOMAIN_PROMPTS = {
     payments: [
       { label: "Biggest decline anomalies", prompt: "Investigate the biggest decline anomalies." },
@@ -2658,8 +2849,130 @@ async function reviewProposalAction(proposalId, decision) {
 }
 
 // ==========================================
-// Phase 3: Transit Ops Dashboard & Alerts
+// Dynamic Transit Metadata Loader & Phase 3-6 Controllers
 // ==========================================
+
+function reloadMdScorecard() {
+  const iframe = document.getElementById("md-scorecard-iframe");
+  const weekSelect = document.getElementById("md-scorecard-week-select");
+  const openLink = document.getElementById("md-scorecard-open-link");
+  const weekStart = weekSelect ? weekSelect.value : "";
+  const query = weekStart ? `?week_start=${encodeURIComponent(weekStart)}` : "";
+  if (openLink) {
+    openLink.href = `/transit/scorecard${query}`;
+  }
+  if (iframe) {
+    iframe.src = `/transit/scorecard${query}${query ? "&" : "?"}_=${Date.now()}`;
+  }
+}
+
+async function initTransitMetadata() {
+  try {
+    const resp = await fetch("/api/transit/metadata");
+    if (!resp.ok) return;
+    const meta = await resp.json();
+    if (!meta.ready) return;
+    transitMetadataLoaded = true;
+
+    // 1. Ops media & station filters
+    const opsMediaSel = document.getElementById("ops-media-select");
+    if (opsMediaSel && Array.isArray(meta.media_types) && meta.media_types.length) {
+      const cur = opsMediaSel.value || "NCMC";
+      opsMediaSel.innerHTML = [
+        '<option value="ALL">All Media</option>',
+        ...meta.media_types.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`),
+      ].join("");
+      opsMediaSel.value = meta.media_types.includes(cur) ? cur : "ALL";
+    }
+
+    const opsStationSel = document.getElementById("ops-station-select");
+    if (opsStationSel && Array.isArray(meta.stations)) {
+      const cur = opsStationSel.value || "ALL";
+      opsStationSel.innerHTML = [
+        '<option value="ALL">All Stations</option>',
+        ...meta.stations.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`),
+      ].join("");
+      opsStationSel.value = meta.stations.includes(cur) ? cur : "ALL";
+    }
+
+    // 2. Station Desk dropdown + sample cards
+    const stationSel = document.getElementById("station-select");
+    if (stationSel && Array.isArray(meta.stations) && meta.stations.length) {
+      const cur = stationSel.value;
+      stationSel.innerHTML = meta.stations
+        .map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`)
+        .join("");
+      if (meta.stations.includes(cur)) stationSel.value = cur;
+    }
+
+    const sampleWrap = document.getElementById("station-sample-cards");
+    if (sampleWrap && Array.isArray(meta.sample_cards) && meta.sample_cards.length) {
+      const cardsHtml = meta.sample_cards.map((c) => {
+        const label = c.decline_code ? `${c.suffix} (${c.decline_code})` : `${c.suffix} (HEALTHY)`;
+        return `<button type="button" class="chip-btn station-sample-chip" data-suffix="${escapeHtml(c.suffix)}" title="${escapeHtml(c.issuer_bank || "")} @ ${escapeHtml(c.station || "")}">${escapeHtml(label)}</button>`;
+      }).join("");
+      sampleWrap.innerHTML = `<span style="font-size: 0.76rem; color: var(--text-secondary); font-weight: 600;">Sample live cards:</span> ${cardsHtml}`;
+      sampleWrap.querySelectorAll(".station-sample-chip").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const suf = btn.getAttribute("data-suffix");
+          const inp = document.getElementById("station-card-input");
+          const lookupBtn = document.getElementById("station-lookup-btn");
+          if (inp && suf) {
+            inp.value = suf;
+            if (lookupBtn) lookupBtn.click();
+          }
+        });
+      });
+    }
+
+    // 3. Assistant quick-check sample card chips
+    const assistantChipsBar = document.getElementById("assistant-chips-bar");
+    if (assistantChipsBar && Array.isArray(meta.sample_cards) && meta.sample_cards.length) {
+      const existingDynamic = assistantChipsBar.querySelectorAll(".assistant-dynamic-chip");
+      existingDynamic.forEach((el) => el.remove());
+      meta.sample_cards.slice(0, 2).forEach((c) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip-btn assistant-chip assistant-dynamic-chip";
+        const promptTxt = `Check card ${c.suffix}`;
+        b.setAttribute("data-text", promptTxt);
+        b.textContent = `Check ${c.suffix}`;
+        b.addEventListener("click", () => {
+          const input = document.getElementById("assistant-chat-input");
+          const form = document.getElementById("assistant-chat-form");
+          if (input && form) {
+            input.value = promptTxt;
+            form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+          }
+        });
+        assistantChipsBar.appendChild(b);
+      });
+    }
+
+    // 4. Banks dropdown
+    const bankSel = document.getElementById("banks-select");
+    if (bankSel && Array.isArray(meta.banks) && meta.banks.length) {
+      const cur = bankSel.value;
+      bankSel.innerHTML = meta.banks
+        .map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`)
+        .join("");
+      bankSel.value = meta.banks.includes(cur) ? cur : meta.banks[0];
+    }
+
+    // 5. MD Scorecard week selector
+    const weekSel = document.getElementById("md-scorecard-week-select");
+    if (weekSel && Array.isArray(meta.weeks)) {
+      const cur = weekSel.value;
+      weekSel.innerHTML = [
+        '<option value="">Full Loaded Period</option>',
+        ...meta.weeks.map((w) => `<option value="${escapeHtml(w.week_start)}">${escapeHtml(w.label)}</option>`),
+      ].join("");
+      if (meta.weeks.some((w) => w.week_start === cur)) weekSel.value = cur;
+    }
+  } catch (err) {
+    console.debug("Error loading transit metadata:", err);
+  }
+}
 
 let opsGatesRows = [];
 let opsSortCol = "decline_rate";
@@ -2668,8 +2981,16 @@ const opsDraftedTickets = {};
 
 function initOpsDashboard() {
   const refreshBtn = document.getElementById("ops-refresh-btn");
+  const mediaSel = document.getElementById("ops-media-select");
+  const stationSel = document.getElementById("ops-station-select");
   if (refreshBtn) {
     refreshBtn.addEventListener("click", fetchOpsData);
+  }
+  if (mediaSel) {
+    mediaSel.addEventListener("change", fetchOpsData);
+  }
+  if (stationSel) {
+    stationSel.addEventListener("change", fetchOpsData);
   }
 
   document.querySelectorAll("#ops-gates-table .ops-sort-th").forEach((th) => {
@@ -2690,15 +3011,23 @@ function initOpsDashboard() {
 }
 
 async function fetchOpsData() {
+  const mediaSel = document.getElementById("ops-media-select");
+  const stationSel = document.getElementById("ops-station-select");
+  const media = mediaSel ? mediaSel.value : "NCMC";
+  const station = stationSel ? stationSel.value : "ALL";
+  const qs = `media=${encodeURIComponent(media)}&station=${encodeURIComponent(station)}`;
+
   try {
-    const [gatesResp, fwResp, anomResp] = await Promise.all([
-      fetch("/api/ops/gates?media=NCMC"),
-      fetch("/api/ops/firmware?media=NCMC"),
+    const [gatesResp, fwResp, trendResp, anomResp] = await Promise.all([
+      fetch(`/api/ops/gates?${qs}`),
+      fetch(`/api/ops/firmware?${qs}`),
+      fetch(`/api/ops/trend?${qs}`),
       fetch("/api/ops/anomalies"),
     ]);
 
     const gatesData = await gatesResp.json();
     const fwData = await fwResp.json();
+    const trendData = await trendResp.json();
     const anomData = await anomResp.json();
 
     const summary = gatesData.summary || {};
@@ -2712,23 +3041,64 @@ async function fetchOpsData() {
     const ncmcDeclEl = document.getElementById("ops-kpi-ncmc-declines");
     const otherTapsEl = document.getElementById("ops-kpi-other-taps");
     const threshEl = document.getElementById("ops-fleet-2x-threshold");
+    const fwTitleEl = document.getElementById("ops-firmware-chart-title");
 
     if (succEl) succEl.textContent = summary.media_success_rate !== undefined ? `${summary.media_success_rate}%` : "--";
     if (declEl) declEl.textContent = summary.media_decline_rate !== undefined ? `${summary.media_decline_rate}%` : "--";
     if (otherEl) otherEl.textContent = summary.other_media_decline_rate !== undefined ? `${summary.other_media_decline_rate}%` : "--";
     if (alertsEl) alertsEl.textContent = String(anomalies.length);
-    if (ncmcTapsEl && summary.media_taps !== undefined) ncmcTapsEl.textContent = `${summary.media_taps} NCMC taps`;
+    if (ncmcTapsEl && summary.media_taps !== undefined) ncmcTapsEl.textContent = `${summary.media_taps} ${summary.media || "NCMC"} taps`;
     if (ncmcDeclEl && summary.media_declines !== undefined) ncmcDeclEl.textContent = `${summary.media_declines} declined`;
-    if (otherTapsEl && summary.other_media_taps !== undefined) otherTapsEl.textContent = `${summary.other_media_taps} non-NCMC taps`;
+    if (otherTapsEl && summary.other_media_taps !== undefined) otherTapsEl.textContent = `${summary.other_media_taps} non-${summary.media || "NCMC"} taps`;
     if (threshEl && gatesData.fleet_threshold_2x !== undefined) threshEl.textContent = String(gatesData.fleet_threshold_2x);
+    if (fwTitleEl) {
+      const stLabel = station !== "ALL" ? ` @ ${station}` : "";
+      fwTitleEl.textContent = `${media === "ALL" ? "All Media" : media} Decline Rate by Firmware${stLabel}`;
+    }
 
     opsGatesRows = gatesData.gates || [];
     renderOpsGatesTable();
     renderOpsFirmwareChart(fwData.firmware || []);
+    renderOpsTrendChart(trendData);
     renderOpsAlerts(anomalies);
   } catch (err) {
     console.debug("Error loading Ops data:", err);
   }
+}
+
+function renderOpsTrendChart(trendData) {
+  const canvas = document.getElementById("ops-trend-chart");
+  const summaryEl = document.getElementById("ops-trend-summary");
+  if (summaryEl && trendData && trendData.ready) {
+    const pk = trendData.peak || {};
+    const off = trendData.off_peak || {};
+    summaryEl.innerHTML = `Peak (07-10, 17-20): <strong>${pk.decline_rate ?? 0}%</strong> (${pk.declines ?? 0}/${pk.taps ?? 0}) &bull; Off-peak: <strong>${off.decline_rate ?? 0}%</strong> (${off.declines ?? 0}/${off.taps ?? 0})`;
+  }
+  if (!canvas || typeof Chart === "undefined") return;
+  if (chartOpsTrend) {
+    chartOpsTrend.destroy();
+    chartOpsTrend = null;
+  }
+  const hourly = (trendData && trendData.hourly) || [];
+  chartOpsTrend = new Chart(canvas.getContext("2d"), {
+    type: "bar",
+    data: {
+      labels: hourly.map((h) => h.label),
+      datasets: [{
+        label: "Decline Rate (%)",
+        data: hourly.map((h) => h.decline_rate),
+        backgroundColor: hourly.map((h) => (h.period === "peak" ? "#dc2626" : "#3b82f6")),
+        borderRadius: 4,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        y: { beginAtZero: true, ticks: { callback: (v) => `${v}%` } },
+      },
+    },
+  });
 }
 
 function renderOpsGatesTable() {
@@ -2978,7 +3348,9 @@ function initStationDesk() {
       if (bankEl) bankEl.textContent = data.issuer_bank || "Unknown";
       const fl = data.flags || {};
       if (flagsEl) {
-        flagsEl.textContent = `first_transit_tap=${fl.first_transit_tap ?? "NULL"}, online_topup_pending=${fl.online_topup_pending ?? "NULL"}`;
+        const balStr = data.latest_balance_inr !== null && data.latest_balance_inr !== undefined ? `, chip_bal=₹${data.latest_balance_inr}` : "";
+        const fareStr = data.latest_fare_inr !== null && data.latest_fare_inr !== undefined ? `, fare=₹${data.latest_fare_inr}` : "";
+        flagsEl.textContent = `first_transit_tap=${fl.first_transit_tap ?? "NULL"}, online_topup_pending=${fl.online_topup_pending ?? "NULL"}${balStr}${fareStr}`;
       }
       if (verdictEl) verdictEl.textContent = data.verdict || "--";
 
@@ -3123,7 +3495,8 @@ function initCommuterAssistant() {
   const input = document.getElementById("assistant-chat-input");
   const stream = document.getElementById("assistant-chat-stream");
   const sendBtn = document.getElementById("assistant-send-btn");
-  const sessionId = `commuter_${Date.now().toString(36)}`;
+  const resetBtn = document.getElementById("assistant-reset-btn");
+  let sessionId = `commuter_${Date.now().toString(36)}`;
 
   function formatAssistantReply(text) {
     return escapeHtml(text)
@@ -3132,24 +3505,46 @@ function initCommuterAssistant() {
       .replace(/\n/g, "<br>");
   }
 
-  function appendBubble(role, text) {
+  function appendBubble(role, text, meta) {
     if (!stream) return;
     const bubble = document.createElement("div");
     const isUser = role === "user";
     bubble.style.cssText = isUser
       ? "align-self: flex-end; max-width: 85%; background: #dcf8c6; color: #0f172a; padding: 9px 12px; border-radius: 10px; box-shadow: 0 1px 1px rgba(0,0,0,0.08); font-size: 0.86rem;"
       : "align-self: flex-start; max-width: 85%; background: #ffffff; color: #0f172a; padding: 9px 12px; border-radius: 10px; box-shadow: 0 1px 1px rgba(0,0,0,0.08); font-size: 0.86rem; line-height: 1.45;";
-    bubble.innerHTML = isUser ? escapeHtml(text) : formatAssistantReply(text);
+    let html = isUser ? escapeHtml(text) : formatAssistantReply(text);
+    if (!isUser && meta && (meta.provider_used || (meta.tools_used && meta.tools_used.length))) {
+      const toolsStr = meta.tools_used && meta.tools_used.length ? ` • tools: ${meta.tools_used.join(", ")}` : "";
+      html += `<div style="margin-top: 5px; font-size: 0.68rem; color: #64748b;">via ${escapeHtml(meta.provider_used || "assistant")}${escapeHtml(toolsStr)}</div>`;
+    }
+    bubble.innerHTML = html;
     stream.appendChild(bubble);
     stream.scrollTop = stream.scrollHeight;
+  }
+
+  if (resetBtn) {
+    resetBtn.addEventListener("click", async () => {
+      try {
+        await fetch(`/api/assistant/session/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      } catch (e) {}
+      sessionId = `commuter_${Date.now().toString(36)}`;
+      if (stream) {
+        stream.innerHTML = `
+          <div style="align-self: flex-start; max-width: 85%; background: #ffffff; color: #0f172a; padding: 9px 12px; border-radius: 10px; box-shadow: 0 1px 1px rgba(0,0,0,0.08); font-size: 0.86rem;">
+            Namaste! Share your NCMC gate issue or the last 4 characters of your card (e.g. <code>C055</code>), and I will help right away.
+          </div>
+        `;
+      }
+      if (input) input.focus();
+    });
   }
 
   document.querySelectorAll(".assistant-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const txt = chip.getAttribute("data-text");
-      if (input && txt) {
+      if (input && txt && form) {
         input.value = txt;
-        input.focus();
+        form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
       }
     });
   });
@@ -3171,7 +3566,11 @@ function initCommuterAssistant() {
           body: JSON.stringify({ session_id: sessionId, text: text }),
         });
         const data = await resp.json();
-        appendBubble("assistant", resp.ok ? (data.reply || "Done.") : (data.detail || "Unable to respond."));
+        appendBubble(
+          "assistant",
+          resp.ok ? (data.reply || "Done.") : (data.detail || "Unable to respond."),
+          resp.ok ? data : null
+        );
       } catch (err) {
         appendBubble("assistant", `Error: ${err.message}`);
       } finally {
@@ -3209,6 +3608,7 @@ function initBanksAndComplaints() {
   const viewComplaints = document.getElementById("banks-view-complaints");
   const classifyBtn = document.getElementById("complaints-classify-btn");
   const themeFilter = document.getElementById("complaints-filter-theme");
+  const ownerFilter = document.getElementById("complaints-filter-owner");
 
   function setSubView(mode) {
     const isComp = mode === "complaints";
@@ -3231,6 +3631,7 @@ function initBanksAndComplaints() {
   if (subComplaintsBtn) subComplaintsBtn.addEventListener("click", () => setSubView("complaints"));
   if (bankSelect) bankSelect.addEventListener("change", fetchBankScorecard);
   if (themeFilter) themeFilter.addEventListener("change", fetchComplaintsList);
+  if (ownerFilter) ownerFilter.addEventListener("change", fetchComplaintsList);
 
   if (classifyBtn) {
     classifyBtn.addEventListener("click", async () => {
@@ -3261,9 +3662,10 @@ async function fetchBankScorecard() {
   const bankSelect = document.getElementById("banks-select");
   const bank = bankSelect ? bankSelect.value : "Godavari Bank";
   try {
-    const [scResp, compResp] = await Promise.all([
+    const [scResp, compResp, declinesResp] = await Promise.all([
       fetch(`/api/issuer/${encodeURIComponent(bank)}/scorecard`),
       fetch(`/api/complaints?bank=${encodeURIComponent(bank)}`),
+      fetch(`/api/issuer/${encodeURIComponent(bank)}/declines`),
     ]);
     if (!scResp.ok) return;
     const sc = await scResp.json();
@@ -3330,6 +3732,28 @@ async function fetchBankScorecard() {
           `).join("")
         : '<tr><td colspan="4" style="padding: 12px; color: var(--text-muted);">No complaints naming this bank yet (run Classify in Complaints view).</td></tr>';
     }
+
+    const declinesBody = document.getElementById("bank-declines-tbody");
+    const declinesCountEl = document.getElementById("bank-declines-count");
+    const declinesTitleEl = document.getElementById("bank-declines-title");
+    if (declinesTitleEl) declinesTitleEl.textContent = `${sc.bank} — Recent Declined NCMC Taps (Tokenized Feed)`;
+    if (declinesBody && declinesResp.ok) {
+      const dData = await declinesResp.json();
+      const feed = dData.declines || [];
+      if (declinesCountEl) declinesCountEl.textContent = `${dData.count ?? feed.length} declined taps`;
+      declinesBody.innerHTML = feed.length
+        ? feed.slice(0, 25).map((d) => `
+            <tr style="border-bottom: 1px solid var(--border-color);">
+              <td style="padding: 7px 8px;">${escapeHtml(d.ts || "")}</td>
+              <td style="padding: 7px 8px;">${escapeHtml(d.station || "")}</td>
+              <td style="padding: 7px 8px;"><code>${escapeHtml(d.gate_id || "")}</code></td>
+              <td style="padding: 7px 8px;"><code>${escapeHtml(d.card_token || "-")}</code></td>
+              <td style="padding: 7px 8px;"><code style="color: #dc2626; font-weight: 700;">${escapeHtml(d.code || "")}</code></td>
+              <td style="padding: 7px 8px;">${escapeHtml(d.plain_reason || "")}</td>
+            </tr>
+          `).join("")
+        : '<tr><td colspan="6" style="padding: 12px; color: var(--text-muted);">No declined NCMC taps for this bank.</td></tr>';
+    }
   } catch (err) {
     console.debug("Error loading bank scorecard:", err);
   }
@@ -3337,12 +3761,25 @@ async function fetchBankScorecard() {
 
 async function fetchComplaintsList() {
   const themeFilter = document.getElementById("complaints-filter-theme");
+  const ownerFilter = document.getElementById("complaints-filter-owner");
   const selectedTheme = themeFilter ? themeFilter.value : "";
-  const url = selectedTheme ? `/api/complaints?theme=${encodeURIComponent(selectedTheme)}` : "/api/complaints";
+  const selectedOwner = ownerFilter ? ownerFilter.value : "";
+  const params = new URLSearchParams();
+  if (selectedTheme) params.set("theme", selectedTheme);
+  if (selectedOwner) params.set("owner", selectedOwner);
+  const qs = params.toString();
+  const url = qs ? `/api/complaints?${qs}` : "/api/complaints";
   try {
     const resp = await fetch(url);
     if (!resp.ok) return;
     const data = await resp.json();
+
+    const totalEl = document.getElementById("complaints-total-count");
+    if (totalEl) {
+      const counts = data.theme_counts || {};
+      const totalAll = Object.values(counts).reduce((acc, v) => acc + Number(v || 0), 0);
+      totalEl.textContent = String(totalAll || data.count || 0);
+    }
 
     const chipsEl = document.getElementById("complaints-theme-chips");
     if (chipsEl) {

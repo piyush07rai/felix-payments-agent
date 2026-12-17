@@ -16,6 +16,7 @@ from app.anthropic_client import (
     AnthropicAnalystClient,
     ProviderError,
     ProviderRefusal,
+    _extract_text_from_blocks,
     _normalize_anthropic_tools,
 )
 from app.audit_logging import log_lifecycle_event
@@ -1155,7 +1156,7 @@ class DeclineAnalystAgent:
         vault: Any,
         findings: List[Dict[str, Any]]
     ) -> str:
-        """Deterministic transit diagnostic fallback running get_transit_baseline across key dimensions."""
+        """Query-aware deterministic transit diagnostic fallback over SQLite transit tools."""
         card_match = re.search(r"(\{\{CARD_REF_\d+\}\}|\bXXXX[0-9A-Fa-f]{4}\b)", prompt)
         if card_match:
             card_res = get_card_status(card_match.group(1))
@@ -1175,6 +1176,159 @@ class DeclineAnalystAgent:
                     f"\n**Latest Decline (`{details['code']}`, Owner: {details['owner']}):** "
                     f"{details['plain_reason_en']} **Fix:** {details['commuter_fix']}"
                 )
+            return "\n".join(lines)
+
+        p_lower = (prompt or "").lower()
+        # Extract current query if wrapped with [CURRENT USER QUERY]
+        if "[current user query]:" in p_lower:
+            p_lower = p_lower.split("[current user query]:", 1)[1].strip()
+
+        is_full_investigate = any(k in p_lower for k in ("comprehensive", "all ", "overall", "media_type", "overview", "full "))
+        asks_station = any(k in p_lower for k in ("station", "sagar central", "tech park", "airport", "old market", "riverside", "university"))
+        asks_firmware = any(k in p_lower for k in ("firmware", "gate", "vendor", "timeout", "read_timeout", "b-2.1", "a-4.0", "duration", "latency"))
+        asks_bank = any(k in p_lower for k in ("bank", "issuer", "godavari", "kaveri", "narmada", "tapti", "first tap", "first_transit_tap", "first use", "svc_not_created"))
+        asks_topup = any(k in p_lower for k in ("top-up", "topup", "top up", "pending", "offline balance", "insuff_offline_bal"))
+        asks_complaints = any(k in p_lower for k in ("complaint", "feedback", "grievance"))
+
+        if asks_complaints and not is_full_investigate:
+            c_sql = run_transit_sql(
+                "SELECT COALESCE(theme, 'unclassified') AS theme, COALESCE(owner, 'Unrouted') AS owner, COUNT(*) AS cnt "
+                "FROM complaints GROUP BY theme, owner ORDER BY cnt DESC;"
+            )
+            if c_sql.get("success") and c_sql.get("rows"):
+                lines = ["### SMRC Commuter Complaints Breakdown\n", "| Theme | Routed Owner | Count |", "| :--- | :--- | :--- |"]
+                for r in c_sql["rows"]:
+                    lines.append(f"| `{r[0]}` | {r[1]} | {r[2]} |")
+                return "\n".join(lines)
+
+        if asks_station and not (is_full_investigate or asks_firmware or asks_bank or asks_topup):
+            st_b = get_transit_baseline("decline_rate", "station")
+            st_ncmc = run_transit_sql(
+                "SELECT station, COUNT(*) AS taps, SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines, "
+                "ROUND(100.0 * SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*), 2) AS decline_pct "
+                "FROM gate_transactions WHERE media_type = 'NCMC' GROUP BY station ORDER BY decline_pct DESC;"
+            )
+            lines = [
+                "### Station-Level Transit Decline Analysis\n",
+                f"Across **{st_b.get('total_taps', 0):,}** total gate taps (fleet decline rate **{st_b.get('fleet_decline_rate', 0)}%**), station-level NCMC decline rates are:\n",
+                "| Station | NCMC Taps | NCMC Declines | NCMC Decline Rate |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+            for r in (st_ncmc.get("rows") or []):
+                lines.append(f"| **{r[0]}** | {r[1]:,} | {r[2]} | {r[3]}% |")
+            return "\n".join(lines)
+
+        if asks_firmware and not (is_full_investigate or asks_bank or asks_topup):
+            fw_sql = run_transit_sql(
+                "SELECT gate_firmware, gate_vendor, COUNT(*) AS taps, "
+                "SUM(CASE WHEN decline_code = 'READ_TIMEOUT' THEN 1 ELSE 0 END) AS timeouts, "
+                "ROUND(100.0 * SUM(CASE WHEN decline_code = 'READ_TIMEOUT' THEN 1 ELSE 0 END) / COUNT(*), 2) AS timeout_pct, "
+                "ROUND(AVG(tap_duration_ms), 1) AS avg_ms "
+                "FROM gate_transactions WHERE media_type = 'NCMC' GROUP BY gate_firmware, gate_vendor ORDER BY timeout_pct DESC;"
+            )
+            dc = lookup_decline_code("READ_TIMEOUT")
+            rows = fw_sql.get("rows") or []
+            if rows:
+                top_fw = rows[0]
+                f1 = draft_action(
+                    problem=f"Elevated NCMC READ_TIMEOUT on firmware {top_fw[0]}",
+                    evidence=f"Firmware {top_fw[0]} ({top_fw[1]}) shows {top_fw[4]}% READ_TIMEOUT ({top_fw[3]}/{top_fw[2]} NCMC taps).",
+                    likely_cause="Gate reader timeout on legacy reader firmware.",
+                    cause_category="AFC vendor",
+                    responsible_party=dc.get("owner", "AFC vendor"),
+                    recommended_action=dc.get("staff_action", "Upgrade firmware and direct commuters to A-4.0 G1/G2."),
+                    suggested_owner="AFC Operations",
+                    priority="P0",
+                    estimated_approval_rate_uplift="+3.5% NCMC approval (Estimated)",
+                )
+                if f1 not in findings:
+                    findings.append(f1)
+            lines = [
+                "### Gate Firmware & Reader Timeout Analysis (NCMC)\n",
+                "| Firmware | Vendor | NCMC Taps | READ_TIMEOUT | Timeout Rate | Avg Duration (ms) |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+            for r in rows:
+                lines.append(f"| **{r[0]}** | {r[1]} | {r[2]:,} | {r[3]} | {r[4]}% | {r[5]} |")
+            if dc.get("found"):
+                lines.append(f"\n**Owner:** `{dc['owner']}` — {dc['staff_action']}")
+            return "\n".join(lines)
+
+        if asks_bank and not (is_full_investigate or asks_firmware or asks_topup):
+            bank_sql = run_transit_sql(
+                "SELECT issuer_bank, COUNT(*) AS taps, "
+                "SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines, "
+                "ROUND(100.0 * SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*), 2) AS decline_pct, "
+                "SUM(CASE WHEN first_transit_tap = 1 THEN 1 ELSE 0 END) AS first_taps, "
+                "SUM(CASE WHEN first_transit_tap = 1 AND decline_code = 'SVC_NOT_CREATED' THEN 1 ELSE 0 END) AS svc_cnt "
+                "FROM gate_transactions WHERE media_type = 'NCMC' AND issuer_bank IS NOT NULL "
+                "GROUP BY issuer_bank ORDER BY decline_pct DESC;"
+            )
+            dc = lookup_decline_code("SVC_NOT_CREATED")
+            rows = bank_sql.get("rows") or []
+            if rows:
+                top_b = rows[0]
+                f_b = draft_action(
+                    problem=f"{top_b[0]} NCMC first-tap failures (SVC_NOT_CREATED)",
+                    evidence=f"{top_b[0]} has {top_b[3]}% overall NCMC decline rate and {top_b[5]}/{top_b[4]} first-tap SVC_NOT_CREATED declines.",
+                    likely_cause="Offline transit wallet service not created before first metro tap.",
+                    cause_category="Issuer bank",
+                    responsible_party=dc.get("owner", "Issuer bank"),
+                    recommended_action=dc.get("staff_action", "Enable transit service at issuance or counter/TOM."),
+                    suggested_owner="Issuer Partnerships",
+                    priority="P0",
+                    estimated_approval_rate_uplift="+5.0% NCMC approval (Estimated)",
+                )
+                if f_b not in findings:
+                    findings.append(f_b)
+            lines = [
+                "### Issuer Bank & First-Tap NCMC Analysis\n",
+                "| Issuer Bank | NCMC Taps | Declines | Decline Rate | First Taps | First-Tap SVC_NOT_CREATED |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+            for r in rows:
+                ft_pct = round(100.0 * r[5] / r[4], 2) if r[4] else 0.0
+                lines.append(f"| **{r[0]}** | {r[1]:,} | {r[2]} | {r[3]}% | {r[4]} | {r[5]} ({ft_pct}%) |")
+            if dc.get("found"):
+                lines.append(f"\n**Owner:** `{dc['owner']}` — {dc['staff_action']}")
+            return "\n".join(lines)
+
+        if asks_topup and not (is_full_investigate or asks_firmware or asks_bank):
+            tp_sql = run_transit_sql(
+                "SELECT online_topup_pending, COUNT(*) AS taps, "
+                "SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines, "
+                "ROUND(100.0 * SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*), 2) AS decline_pct, "
+                "SUM(CASE WHEN decline_code = 'INSUFF_OFFLINE_BAL' THEN 1 ELSE 0 END) AS insuff_cnt "
+                "FROM gate_transactions WHERE media_type = 'NCMC' AND online_topup_pending IS NOT NULL "
+                "GROUP BY online_topup_pending ORDER BY online_topup_pending DESC;"
+            )
+            dc = lookup_decline_code("INSUFF_OFFLINE_BAL")
+            rows = tp_sql.get("rows") or []
+            if rows:
+                top_tp = rows[0]
+                f_tp = draft_action(
+                    problem="Pending online top-up INSUFF_OFFLINE_BAL declines",
+                    evidence=f"online_topup_pending={top_tp[0]} shows {top_tp[3]}% decline rate ({top_tp[4]}/{top_tp[1]} NCMC taps INSUFF_OFFLINE_BAL).",
+                    likely_cause="Online top-up funds not yet written to the NCMC card chip before gate tap.",
+                    cause_category="Issuer bank / acquirer",
+                    responsible_party=dc.get("owner", "Issuer bank / acquirer"),
+                    recommended_action=dc.get("staff_action", "Direct commuters to balance-update top-up points before gates."),
+                    suggested_owner="SMRC Station Ops",
+                    priority="P1",
+                    estimated_approval_rate_uplift="+6.5% NCMC approval (Estimated)",
+                )
+                if f_tp not in findings:
+                    findings.append(f_tp)
+            lines = [
+                "### Pending Online Top-Up NCMC Impact\n",
+                "| Online Top-Up Pending | NCMC Taps | Total Declines | Decline Rate | INSUFF_OFFLINE_BAL |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+            for r in rows:
+                lbl = "Yes (1)" if str(r[0]) == "1" else "No (0)"
+                lines.append(f"| **{lbl}** | {r[1]:,} | {r[2]} | {r[3]}% | {r[4]} |")
+            if dc.get("found"):
+                lines.append(f"\n**Owner:** `{dc['owner']}` — {dc['staff_action']}")
             return "\n".join(lines)
 
         media_b = get_transit_baseline("decline_rate", "media_type")
@@ -1328,42 +1482,63 @@ class DeclineAnalystAgent:
         return template_desc, "template"
 
     def _generate_plain_text(self, prompt: str, max_tokens: int = 512) -> tuple:
-        """Dispatch a single tool-free text-generation call to the active configured LLM provider."""
-        try:
-            if self.provider == "gemini" and self.is_configured:
-                client = self.get_client()
-                if client is not None:
-                    resp = client.models.generate_content(model=self.model_name, contents=prompt)
-                    text = (getattr(resp, "text", "") or "").strip()
-                    if text:
-                        return text, "gemini"
+        """Dispatch a tool-free text-generation call to active LLM provider with failover."""
+        if self.provider == "fallback":
+            return None, None
 
-            elif self.provider == "openai" and self.is_openai_configured:
-                resp = self.openai_client._call_chat_api(
-                    messages=[{"role": "user", "content": prompt}],
-                    tools=None,
-                    timeout=settings.LLM_TIMEOUT_SECONDS,
-                )
-                choices = resp.get("choices") or []
-                text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
-                if text:
-                    return text, "openai"
+        def _try_gemini():
+            if not (self.is_configured and GENAI_AVAILABLE):
+                raise RuntimeError("Gemini unavailable")
+            client = self.get_client()
+            if client is None:
+                raise RuntimeError("Gemini client unavailable")
+            resp = client.models.generate_content(model=self.model_name, contents=prompt)
+            text = (getattr(resp, "text", "") or "").strip()
+            if text:
+                return text, "gemini"
+            raise RuntimeError("Empty Gemini response")
 
-            elif self.provider == "anthropic" and self.is_anthropic_configured:
-                sdk = self.anthropic_client._build_client()
-                resp = sdk.beta.messages.create(
-                    model=self.anthropic_model,
-                    max_tokens=max_tokens,
-                    messages=[{"role": "user", "content": prompt}],
-                    output_config={"effort": self.anthropic_client.effort},
-                    betas=["server-side-fallback-2026-07-01"],
-                    fallbacks="default",
-                )
-                text = _extract_text_from_blocks(getattr(resp, "content", None))
-                if text:
-                    return text, "anthropic"
-        except Exception as exc:
-            logger.warning("Plain LLM text generation failed (%s).", exc)
+        def _try_openai():
+            if not self.is_openai_configured:
+                raise RuntimeError("OpenAI unavailable")
+            resp = self.openai_client._call_chat_api(
+                messages=[{"role": "user", "content": prompt}],
+                tools=None,
+                timeout=settings.LLM_TIMEOUT_SECONDS,
+            )
+            choices = resp.get("choices") or []
+            text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            if text:
+                return text, "openai"
+            raise RuntimeError("Empty OpenAI response")
+
+        def _try_anthropic():
+            if not self.is_anthropic_configured:
+                raise RuntimeError("Anthropic unavailable")
+            sdk = self.anthropic_client._build_client()
+            resp = sdk.beta.messages.create(
+                model=self.anthropic_model,
+                max_tokens=max_tokens,
+                messages=[{"role": "user", "content": prompt}],
+                output_config={"effort": self.anthropic_client.effort},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+            )
+            text = _extract_text_from_blocks(getattr(resp, "content", None))
+            if text:
+                return text, "anthropic"
+            raise RuntimeError("Empty Anthropic response")
+
+        runners = {"gemini": _try_gemini, "openai": _try_openai, "anthropic": _try_anthropic}
+        order = [self.provider] if self.provider in runners else []
+        if self.enable_failover:
+            order.extend(p for p in ("gemini", "openai", "anthropic") if p not in order)
+
+        for cand in order:
+            try:
+                return runners[cand]()
+            except Exception as exc:
+                logger.warning("Plain LLM text generation (%s) failed (%s).", cand, exc)
         return None, None
 
     def generate_scorecard_commentary(self, scorecard: Dict[str, Any]) -> Optional[str]:

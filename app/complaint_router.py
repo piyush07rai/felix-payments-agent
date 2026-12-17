@@ -86,10 +86,40 @@ CLASSIFICATION_JSON_SCHEMA: Dict[str, Any] = {
 }
 
 
+def _get_canonical_stations() -> Tuple[str, ...]:
+    """Return distinct stations from gate_transactions merged with defaults."""
+    stations = set(CANONICAL_STATIONS)
+    try:
+        with get_connection(read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT station FROM gate_transactions WHERE station IS NOT NULL AND TRIM(station) != '';"
+            ).fetchall()
+            for r in rows:
+                stations.add(str(r["station"]).strip())
+    except Exception:
+        pass
+    return tuple(sorted(stations))
+
+
+def _get_canonical_banks() -> Tuple[str, ...]:
+    """Return distinct issuer banks from gate_transactions merged with defaults."""
+    banks = set(CANONICAL_BANKS)
+    try:
+        with get_connection(read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT issuer_bank FROM gate_transactions WHERE issuer_bank IS NOT NULL AND TRIM(issuer_bank) != '';"
+            ).fetchall()
+            for r in rows:
+                banks.add(str(r["issuer_bank"]).strip())
+    except Exception:
+        pass
+    return tuple(sorted(banks))
+
+
 def _extract_station(text: str) -> Optional[str]:
     """Return canonical station name only when explicitly named in complaint text."""
     low = (text or "").lower()
-    for st in CANONICAL_STATIONS:
+    for st in _get_canonical_stations():
         if st.lower() in low:
             return st
     return None
@@ -98,7 +128,7 @@ def _extract_station(text: str) -> Optional[str]:
 def _extract_bank(text: str) -> Optional[str]:
     """Return canonical bank name only when explicitly named in complaint text."""
     low = (text or "").lower()
-    for bank in CANONICAL_BANKS:
+    for bank in _get_canonical_banks():
         short = bank.lower().replace(" bank", "")
         if bank.lower() in low or re.search(rf"\b{re.escape(short)}\b", low):
             return bank
@@ -169,7 +199,7 @@ def _normalize_row(item: Dict[str, Any], original_text: str) -> Dict[str, Any]:
     raw_station = item.get("station")
     station = None
     if raw_station:
-        for st in CANONICAL_STATIONS:
+        for st in _get_canonical_stations():
             if st.lower() == str(raw_station).strip().lower() and st.lower() in original_text.lower():
                 station = st
                 break
@@ -179,7 +209,7 @@ def _normalize_row(item: Dict[str, Any], original_text: str) -> Dict[str, Any]:
     raw_bank = item.get("issuer_bank")
     bank = None
     if raw_bank:
-        for b in CANONICAL_BANKS:
+        for b in _get_canonical_banks():
             if b.lower() == str(raw_bank).strip().lower() and b.lower().replace(" bank", "") in original_text.lower():
                 bank = b
                 break
@@ -196,81 +226,102 @@ def _normalize_row(item: Dict[str, Any], original_text: str) -> Dict[str, Any]:
 
 
 def _classify_batch_with_llm(rows: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
-    """Classify all complaints in a single structured-output call using the active LLM provider."""
+    """Classify all complaints in a single structured-output call using active LLM provider (with failover)."""
     provider = analyst_agent.provider
+    if provider == "fallback":
+        return None
+    stations = list(_get_canonical_stations())
+    banks = list(_get_canonical_banks())
     payload_rows = [{"complaint_id": r["complaint_id"], "text": r["text"]} for r in rows]
     prompt = (
         "Classify every SMRC metro commuter complaint below into exactly one theme from "
-        f"{list(ALLOWED_THEMES)}. Extract `station` (only one of {list(CANONICAL_STATIONS)} if named in text, else null) "
-        f"and `issuer_bank` (only one of {list(CANONICAL_BANKS)} if named in text, else null).\n\n"
+        f"{list(ALLOWED_THEMES)}. Extract `station` (only one of {stations} if named in text, else null) "
+        f"and `issuer_bank` (only one of {banks} if named in text, else null).\n\n"
         + json.dumps(payload_rows, ensure_ascii=False)
     )
 
-    try:
-        if provider == "gemini" and analyst_agent.is_configured and GENAI_AVAILABLE:
-            client = analyst_agent.get_client()
-            if client is not None:
-                cfg = types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ComplaintClassificationBatch,
-                    temperature=0.1,
-                )
-                resp = client.models.generate_content(
-                    model=analyst_agent.model_name,
-                    contents=prompt,
-                    config=cfg,
-                )
-                parsed = json.loads((getattr(resp, "text", "") or "").strip())
-                return parsed.get("items") if isinstance(parsed, dict) else parsed
+    def _run_gemini():
+        if not (analyst_agent.is_configured and GENAI_AVAILABLE):
+            raise RuntimeError("Gemini unavailable")
+        client = analyst_agent.get_client()
+        if client is None:
+            raise RuntimeError("Gemini client unavailable")
+        cfg = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ComplaintClassificationBatch,
+            temperature=0.1,
+        )
+        resp = client.models.generate_content(
+            model=analyst_agent.model_name,
+            contents=prompt,
+            config=cfg,
+        )
+        parsed = json.loads((getattr(resp, "text", "") or "").strip())
+        return parsed.get("items") if isinstance(parsed, dict) else parsed
 
-        elif provider == "openai" and analyst_agent.is_openai_configured:
-            import urllib.request
-            url = "https://api.openai.com/v1/chat/completions"
-            headers = {
-                "Authorization": f"Bearer {analyst_agent.openai_client.api_key.strip()}",
-                "Content-Type": "application/json; charset=utf-8",
-            }
-            body = {
-                "model": analyst_agent.openai_model,
-                "messages": [{"role": "user", "content": prompt}],
-                "response_format": {
+    def _run_openai():
+        if not analyst_agent.is_openai_configured:
+            raise RuntimeError("OpenAI unavailable")
+        import urllib.request
+        url = "https://api.openai.com/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {analyst_agent.openai_client.api_key.strip()}",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+        body = {
+            "model": analyst_agent.openai_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "complaint_classifications",
+                    "strict": True,
+                    "schema": CLASSIFICATION_JSON_SCHEMA,
+                },
+            },
+            "temperature": 0.1,
+        }
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=settings.LLM_TIMEOUT_SECONDS) as resp:
+            api_resp = json.loads(resp.read().decode("utf-8"))
+        content = api_resp["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        return parsed.get("items")
+
+    def _run_anthropic():
+        if not analyst_agent.is_anthropic_configured:
+            raise RuntimeError("Anthropic unavailable")
+        sdk = analyst_agent.anthropic_client._build_client()
+        resp = sdk.beta.messages.create(
+            model=analyst_agent.anthropic_model,
+            max_tokens=8000,
+            messages=[{"role": "user", "content": prompt}],
+            output_config={
+                "effort": "low",
+                "format": {
                     "type": "json_schema",
-                    "json_schema": {
-                        "name": "complaint_classifications",
-                        "strict": True,
-                        "schema": CLASSIFICATION_JSON_SCHEMA,
-                    },
+                    "schema": CLASSIFICATION_JSON_SCHEMA,
                 },
-                "temperature": 0.1,
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=settings.LLM_TIMEOUT_SECONDS) as resp:
-                api_resp = json.loads(resp.read().decode("utf-8"))
-            content = api_resp["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            return parsed.get("items")
+            },
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+        txt = _extract_text_from_blocks(getattr(resp, "content", None))
+        parsed = json.loads(txt)
+        return parsed.get("items")
 
-        elif provider == "anthropic" and analyst_agent.is_anthropic_configured:
-            sdk = analyst_agent.anthropic_client._build_client()
-            resp = sdk.beta.messages.create(
-                model=analyst_agent.anthropic_model,
-                max_tokens=8000,
-                messages=[{"role": "user", "content": prompt}],
-                output_config={
-                    "effort": "low",
-                    "format": {
-                        "type": "json_schema",
-                        "schema": CLASSIFICATION_JSON_SCHEMA,
-                    },
-                },
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
-            txt = _extract_text_from_blocks(getattr(resp, "content", None))
-            parsed = json.loads(txt)
-            return parsed.get("items")
-    except Exception as exc:
-        logger.warning("Structured LLM complaint classification failed (%s); using keyword classifier.", exc)
+    runners = {"gemini": _run_gemini, "openai": _run_openai, "anthropic": _run_anthropic}
+    order = [provider] if provider in runners else []
+    if analyst_agent.enable_failover:
+        order.extend(p for p in ("gemini", "openai", "anthropic") if p not in order)
+
+    for cand in order:
+        try:
+            items = runners[cand]()
+            if items:
+                return items
+        except Exception as exc:
+            logger.warning("Structured LLM complaint classification (%s) failed (%s).", cand, exc)
 
     return None
 

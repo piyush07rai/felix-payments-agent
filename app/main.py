@@ -33,12 +33,13 @@ from app.monitor import (
     firmware_health,
     gate_health,
     hourly_trend,
+    overview_transit_analytics,
 )
 from app.security.approval import approval_store
 from app.card_diagnosis import build_station_guidance, diagnose_card
-from app.commuter_assistant import classify_station_problem, handle_assistant_message
+from app.commuter_assistant import ASSISTANT_SESSIONS, classify_station_problem, handle_assistant_message
 from app.complaint_router import classify_complaints, list_complaints
-from app.issuer_scorecard import get_issuer_declines_feed, get_issuer_scorecard
+from app.issuer_scorecard import get_issuer_declines_feed, get_issuer_scorecard, list_supported_banks
 from app.transit.scorecard import build_scorecard, render_scorecard_html
 from app.tools import (
     AVAILABLE_TOOLS,
@@ -335,7 +336,7 @@ async def upload_transit_workbook(
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
             tmp.write(raw_bytes)
             tmp_path = tmp.name
-        stats = load_smrc_workbook(tmp_path, replace=replace)
+        stats = load_smrc_workbook(tmp_path, replace=replace, display_filename=filename)
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={
@@ -630,126 +631,21 @@ async def get_investigation_detail(investigation_id: str):
 
 
 # ==========================================
-# Block 5: Overview Analytics
+# Block 5: Overview Analytics (Transit)
 # ==========================================
 
 @app.get("/api/analytics/overview")
 async def get_overview_analytics():
-    """Calculate actual summary KPIs and chart aggregations from transactions database."""
-    total_txns = get_transaction_count()
-    if total_txns == 0:
+    """Calculate transit KPIs and the 6 overview diagnostic charts from gate_transactions."""
+    try:
+        return overview_transit_analytics()
+    except Exception as exc:
+        logger.exception("Error calculating transit overview analytics")
         return {
             "dataset_loaded": False,
-            "transaction_count": 0,
-            "message": "No transaction dataset loaded. Upload a CSV file to begin.",
-            "metrics": None,
-            "charts": None
-        }
-
-    try:
-        with get_connection(read_only=True) as conn:
-            cursor = conn.cursor()
-
-            # 1. High-level KPI metrics
-            kpi_query = """
-                SELECT
-                    COUNT(*) as total,
-                    SUM(CASE WHEN response_code = '00' THEN 1 ELSE 0 END) as approved,
-                    SUM(CASE WHEN response_code != '00' THEN 1 ELSE 0 END) as declined,
-                    SUM(CASE WHEN response_code IN ('91', '96') THEN 1 ELSE 0 END) as technical,
-                    SUM(CASE WHEN response_code IN ('05', '51') OR (response_code != '00' AND response_code NOT IN ('91', '96')) THEN 1 ELSE 0 END) as business
-                FROM transactions;
-            """
-            cursor.execute(kpi_query)
-            row = cursor.fetchone()
-            tot = int(row["total"])
-            appr = int(row["approved"] or 0)
-            decl = int(row["declined"] or 0)
-            tech = int(row["technical"] or 0)
-            biz = int(row["business"] or 0)
-
-            appr_rate = round(appr * 100.0 / tot, 2) if tot > 0 else 0.0
-            decl_rate = round(decl * 100.0 / tot, 2) if tot > 0 else 0.0
-            tech_rate = round(tech * 100.0 / tot, 2) if tot > 0 else 0.0
-            biz_rate = round(biz * 100.0 / tot, 2) if tot > 0 else 0.0
-
-            # 2. Approval rate over time
-            time_query = """
-                SELECT
-                    SUBSTR(ts, 1, 13) as time_bucket,
-                    COUNT(*) as volume,
-                    ROUND(100.0 * SUM(CASE WHEN response_code = '00' THEN 1 ELSE 0 END) / COUNT(*), 2) as approval_rate
-                FROM transactions
-                GROUP BY time_bucket
-                ORDER BY time_bucket ASC
-                LIMIT 30;
-            """
-            cursor.execute(time_query)
-            time_rows = [dict(r) for r in cursor.fetchall()]
-
-            # 3. Response-code distribution
-            code_query = """
-                SELECT
-                    response_code,
-                    COUNT(*) as count
-                FROM transactions
-                GROUP BY response_code
-                ORDER BY count DESC
-                LIMIT 8;
-            """
-            cursor.execute(code_query)
-            code_rows = [dict(r) for r in cursor.fetchall()]
-
-            # 4. Approval rate by network
-            network_query = """
-                SELECT
-                    COALESCE(network, 'Unknown') as network,
-                    COUNT(*) as volume,
-                    ROUND(100.0 * SUM(CASE WHEN response_code = '00' THEN 1 ELSE 0 END) / COUNT(*), 2) as approval_rate
-                FROM transactions
-                GROUP BY network
-                ORDER BY volume DESC;
-            """
-            cursor.execute(network_query)
-            network_rows = [dict(r) for r in cursor.fetchall()]
-
-            # 5. Approval rate by channel
-            channel_query = """
-                SELECT
-                    COALESCE(channel, 'Unknown') as channel,
-                    COUNT(*) as volume,
-                    ROUND(100.0 * SUM(CASE WHEN response_code = '00' THEN 1 ELSE 0 END) / COUNT(*), 2) as approval_rate
-                FROM transactions
-                GROUP BY channel
-                ORDER BY volume DESC;
-            """
-            cursor.execute(channel_query)
-            network_rows_channel = [dict(r) for r in cursor.fetchall()]
-
-            return {
-                "dataset_loaded": True,
-                "transaction_count": tot,
-                "metrics": {
-                    "total_transactions": tot,
-                    "approval_rate": appr_rate,
-                    "decline_rate": decl_rate,
-                    "technical_failure_rate": tech_rate,
-                    "business_decline_rate": biz_rate
-                },
-                "charts": {
-                    "approval_over_time": time_rows,
-                    "response_code_distribution": code_rows,
-                    "approval_by_network": network_rows,
-                    "approval_by_channel": network_rows_channel
-                }
-            }
-    except Exception as exc:
-        logger.exception("Error calculating overview analytics")
-        return {
-            "dataset_loaded": True,
             "error": str(exc),
             "metrics": None,
-            "charts": None
+            "charts": None,
         }
 
 
@@ -1101,22 +997,90 @@ async def clear_integration_session(session_id: str):
 # Block 9: Felix Transit Ops Monitoring APIs (Phase 3)
 # ==========================================
 
+@app.get("/api/transit/metadata")
+async def get_transit_metadata():
+    """Return dynamic stations, issuer banks, media types, weeks, and representative card suffixes from SQLite."""
+    has_data = get_gate_transaction_count() > 0
+    stations = []
+    media_types = []
+    sample_cards = []
+    banks = list_supported_banks()
+    weeks = []
+
+    if has_data:
+        with get_connection(read_only=True) as conn:
+            stations = [
+                str(r[0]) for r in conn.execute(
+                    "SELECT DISTINCT station FROM gate_transactions WHERE station IS NOT NULL AND TRIM(station) != '' ORDER BY station ASC;"
+                ).fetchall()
+            ]
+            media_types = [
+                str(r[0]) for r in conn.execute(
+                    "SELECT DISTINCT media_type FROM gate_transactions WHERE media_type IS NOT NULL AND TRIM(media_type) != '' ORDER BY media_type ASC;"
+                ).fetchall()
+            ]
+            # Pick 1 real masked card suffix per key scenario so Station/Assistant UI can test real DB records
+            seen_suffixes = set()
+            sample_queries = [
+                ("SVC_NOT_CREATED", "SELECT card_ref, issuer_bank, station, decline_code FROM gate_transactions g1 WHERE media_type='NCMC' AND card_ref IS NOT NULL AND result='DECLINED' AND decline_code='SVC_NOT_CREATED' AND ts=(SELECT MAX(g2.ts) FROM gate_transactions g2 WHERE g2.card_ref=g1.card_ref AND g2.result='DECLINED') LIMIT 1;"),
+                ("TOPUP_PENDING", "SELECT card_ref, issuer_bank, station, decline_code FROM gate_transactions g1 WHERE media_type='NCMC' AND card_ref IS NOT NULL AND result='DECLINED' AND decline_code='INSUFF_OFFLINE_BAL' AND online_topup_pending=1 AND ts=(SELECT MAX(g2.ts) FROM gate_transactions g2 WHERE g2.card_ref=g1.card_ref AND g2.result='DECLINED') LIMIT 1;"),
+                ("READ_TIMEOUT", "SELECT card_ref, issuer_bank, station, decline_code FROM gate_transactions g1 WHERE media_type='NCMC' AND card_ref IS NOT NULL AND result='DECLINED' AND decline_code='READ_TIMEOUT' AND ts=(SELECT MAX(g2.ts) FROM gate_transactions g2 WHERE g2.card_ref=g1.card_ref AND g2.result='DECLINED') LIMIT 1;"),
+                ("CARD_BLOCKED", "SELECT card_ref, issuer_bank, station, decline_code FROM gate_transactions g1 WHERE media_type='NCMC' AND card_ref IS NOT NULL AND result='DECLINED' AND decline_code='CARD_BLOCKED' AND ts=(SELECT MAX(g2.ts) FROM gate_transactions g2 WHERE g2.card_ref=g1.card_ref AND g2.result='DECLINED') LIMIT 1;"),
+                ("LOW_BAL", "SELECT card_ref, issuer_bank, station, decline_code FROM gate_transactions g1 WHERE media_type='NCMC' AND card_ref IS NOT NULL AND result='DECLINED' AND decline_code='INSUFF_OFFLINE_BAL' AND COALESCE(online_topup_pending,0)=0 AND ts=(SELECT MAX(g2.ts) FROM gate_transactions g2 WHERE g2.card_ref=g1.card_ref AND g2.result='DECLINED') LIMIT 1;"),
+                ("HEALTHY", "SELECT card_ref, issuer_bank, station, NULL AS decline_code FROM gate_transactions WHERE media_type='NCMC' AND card_ref IS NOT NULL GROUP BY card_ref HAVING SUM(CASE WHEN result='DECLINED' THEN 1 ELSE 0 END)=0 LIMIT 1;"),
+            ]
+            for tag, q_sql in sample_queries:
+                row = conn.execute(q_sql).fetchone()
+                if row and row["card_ref"]:
+                    ref = str(row["card_ref"])
+                    suf = ref[-4:].upper()
+                    if suf not in seen_suffixes:
+                        seen_suffixes.add(suf)
+                        sample_cards.append({
+                            "suffix": suf,
+                            "tag": tag,
+                            "issuer_bank": row["issuer_bank"],
+                            "station": row["station"],
+                            "decline_code": row["decline_code"],
+                        })
+        sc = build_scorecard()
+        weeks = sc.get("available_weeks", [])
+
+    return {
+        "ready": has_data,
+        "stations": stations,
+        "banks": banks,
+        "media_types": media_types,
+        "weeks": weeks,
+        "sample_cards": sample_cards,
+    }
+
+
 @app.get("/api/ops/gates")
-async def get_ops_gates(media: str = Query("NCMC", description="Transit media type filter")):
+async def get_ops_gates(
+    media: str = Query("NCMC", description="Transit media type filter or 'ALL'"),
+    station: Optional[str] = Query(None, description="Optional station filter"),
+):
     """Return per-gate health metrics and NCMC vs other-media summary KPIs."""
-    return gate_health(media=media)
+    return gate_health(media=media, station=station)
 
 
 @app.get("/api/ops/firmware")
-async def get_ops_firmware(media: str = Query("NCMC", description="Transit media type filter")):
+async def get_ops_firmware(
+    media: str = Query("NCMC", description="Transit media type filter or 'ALL'"),
+    station: Optional[str] = Query(None, description="Optional station filter"),
+):
     """Return per-firmware health metrics plus median and p10 tap durations."""
-    return firmware_health(media=media)
+    return firmware_health(media=media, station=station)
 
 
 @app.get("/api/ops/trend")
-async def get_ops_trend(media: str = Query("NCMC", description="Transit media type filter")):
+async def get_ops_trend(
+    media: str = Query("NCMC", description="Transit media type filter or 'ALL'"),
+    station: Optional[str] = Query(None, description="Optional station filter"),
+):
     """Return hourly decline trend split into peak (07-10, 17-20) vs off-peak."""
-    return hourly_trend(media=media)
+    return hourly_trend(media=media, station=station)
 
 
 @app.get("/api/ops/anomalies")
@@ -1263,6 +1227,13 @@ async def post_assistant_message(req: AssistantMessageRequest):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
+@app.delete("/api/assistant/session/{session_id}")
+async def reset_assistant_session(session_id: str):
+    """Clear an in-memory commuter assistant conversation session."""
+    ASSISTANT_SESSIONS.pop((session_id or "").strip(), None)
+    return {"success": True, "session_id": session_id}
+
+
 # ==========================================
 # Block 11: Complaints Routing & Issuer Scorecard APIs (Phase 5)
 # ==========================================
@@ -1340,37 +1311,5 @@ async def get_bank_declines(
             detail=f"Unknown issuer bank '{bank}'.",
         )
     return data
-
-
-# ==========================================
-# Block 12: Weekly MD Executive Scorecard (Phase 6)
-# ==========================================
-
-@app.get("/api/transit/scorecard")
-async def get_transit_scorecard_json(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
-    """Return weekly NCMC MD scorecard JSON (SQL metrics + optional AI board commentary)."""
-    try:
-        sc = build_scorecard(week_start=week_start)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
-
-    commentary = analyst_agent.generate_scorecard_commentary(sc)
-    return {
-        **sc,
-        "commentary": commentary,
-        "commentary_label": "AI-drafted commentary, check before sending" if commentary else None,
-    }
-
-
-@app.get("/transit/scorecard", response_class=HTMLResponse)
-async def get_transit_scorecard_html(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
-    """Return standalone A4-printable HTML scorecard page (inline CSS, no external assets)."""
-    try:
-        sc = build_scorecard(week_start=week_start)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
-
-    commentary = analyst_agent.generate_scorecard_commentary(sc)
-    return HTMLResponse(content=render_scorecard_html(sc, commentary=commentary))
 
 

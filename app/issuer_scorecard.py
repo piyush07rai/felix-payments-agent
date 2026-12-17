@@ -13,12 +13,34 @@ SUPPORTED_BANKS = (
 )
 
 
+def list_supported_banks() -> List[str]:
+    """Return distinct NCMC issuer banks from SQLite, falling back to defaults if empty."""
+    db_path = get_db_path()
+    if db_path.exists() and get_gate_transaction_count() > 0:
+        try:
+            with get_connection(read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT issuer_bank
+                    FROM gate_transactions
+                    WHERE media_type = 'NCMC' AND issuer_bank IS NOT NULL AND TRIM(issuer_bank) != ''
+                    ORDER BY issuer_bank ASC;
+                    """
+                ).fetchall()
+                banks = [str(r["issuer_bank"]).strip() for r in rows if r["issuer_bank"]]
+                if banks:
+                    return banks
+        except Exception:
+            pass
+    return list(SUPPORTED_BANKS)
+
+
 def resolve_bank_name(bank_query: str) -> Optional[str]:
     """Resolve exact or short bank name (e.g. 'Godavari' -> 'Godavari Bank'), or None if unknown."""
     raw = (bank_query or "").strip().lower()
     if not raw:
         return None
-    for bank in SUPPORTED_BANKS:
+    for bank in list_supported_banks():
         if raw == bank.lower() or raw == bank.lower().replace(" bank", ""):
             return bank
     return None

@@ -5,11 +5,12 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.agent import GENAI_AVAILABLE, analyst_agent, types
-from app.anthropic_client import AnthropicAnalystClient
+from app.anthropic_client import AnthropicAnalystClient, _extract_text_from_blocks
 from app.card_diagnosis import build_station_guidance, diagnose_card, get_escalation_contact
+from app.config import settings
 from app.database import get_connection, init_database
 from app.privacy import PrivacyVault, reset_active_privacy_vault, set_active_privacy_vault
 from app.transit.tools import lookup_decline_code, to_anthropic_tools, to_openai_tools
@@ -20,16 +21,34 @@ SYSTEM_INSTRUCTION_ASSISTANT = """You are the SMRC Metro Commuter Card Assistant
 
 STRICT RULES:
 1. LANGUAGE MATCHING: Always reply in the same language and script the commuter used (English, Hindi in Devanagari, or Hinglish in Latin script).
-2. ASK FOR LAST 4 CHARACTERS: If the commuter has not provided the last 4 characters of their card (e.g. C055 or 52D0), politely ask for the last 4 characters first before guessing.
-3. DIAGNOSE FIRST: Once you have the 4-character suffix, call `get_card_status(card_suffix)` first. If a decline code is present, also check `lookup_decline_code(code)` if needed, and give the specific actionable fix from the tool result.
+2. ANSWER SYMPTOM & CODE QUESTIONS DIRECTLY FIRST: If the commuter describes a gate issue (e.g. pending top-up, brand-new card not accepted, reader timeout, blocked card) or asks about a decline code without giving a 4-character card suffix, call `lookup_decline_code(code)` when relevant, give the clear actionable explanation for their exact issue first, and then politely ask for the last 4 characters of their card (e.g. C055 or 52D0) to check their specific tap history.
+3. DIAGNOSE CARD WHEN SUFFIX IS AVAILABLE: Once you have the 4-character suffix, call `get_card_status(card_suffix)` first. Answer the commuter's exact question (tap history, offline balance vs fare, decline reason, SLA/contact, or overall status) using only facts returned by your tools.
 4. NO OVER-PROMISING: Never promise a refund or a timeline beyond the SLA returned by `get_card_status` (`escalation_sla_hours`).
 5. PRIVACY & ISOLATION: Never reveal information about any other cards. Preserve surrogate tokens like `{{CARD_REF_1}}` in tool calls and responses.
-6. ESCALATE WHEN UNRESOLVED: If the commuter says the suggested fix did not work (or remains stuck after trying), call `raise_case(card_suffix, summary, category)` and share the returned `case_id` and SLA.
+6. ESCALATE WHEN UNRESOLVED: If the commuter says the suggested fix did not work (or asks to file a complaint/escalate), call `raise_case(card_suffix, summary, category)` and share the returned `case_id` and SLA.
 7. NO SQL / NO INVENTED NUMBERS: You have NO SQL query tools. Only state facts returned by your tools.
 """
 
 # In-memory session store for commuter assistant conversations
 ASSISTANT_SESSIONS: Dict[str, List[Dict[str, str]]] = {}
+
+_HINGLISH_MARKERS = {
+    "mera", "meri", "mere", "nahi", "nhi", "kyu", "kyun", "kya", "kaise",
+    "kab", "kahan", "paisa", "paise", "kat", "gaya", "gayi", "chal", "raha",
+    "rahi", "pe", "hai", "hain", "kar", "karo", "karna", "naya", "pehli",
+    "baar", "madad", "bol", "dikha", "bata", "batao", "chala", "kaam",
+    "kitne", "ghante", "kiska", "kisko", "abhi", "thik",
+}
+
+_KNOWN_DECLINE_CODES = (
+    "SVC_NOT_CREATED",
+    "INSUFF_OFFLINE_BAL",
+    "READ_TIMEOUT",
+    "CARD_BLOCKED",
+    "QR_EXPIRED",
+    "TOKEN_INVALID",
+    "SMRC_LOW_BAL",
+)
 
 
 def get_card_status(card_suffix: str) -> Dict[str, Any]:
@@ -73,6 +92,11 @@ def get_card_status(card_suffix: str) -> Dict[str, Any]:
         "card_ref": card_token,
         "card_suffix": guided.get("card_suffix"),
         "issuer_bank": guided.get("issuer_bank"),
+        "latest_station": guided.get("latest_station"),
+        "latest_gate": guided.get("latest_gate"),
+        "latest_firmware": guided.get("latest_firmware"),
+        "latest_balance_inr": guided.get("latest_balance_inr"),
+        "latest_fare_inr": guided.get("latest_fare_inr"),
         "verdict": guided.get("verdict"),
         "latest_decline_code": guided.get("latest_decline_code"),
         "latest_decline": guided.get("latest_decline"),
@@ -81,6 +105,7 @@ def get_card_status(card_suffix: str) -> Dict[str, Any]:
         "escalation_owner": guided.get("owner"),
         "escalation_sla_hours": contact.get("sla_hours"),
         "escalation_contact_name": contact.get("name"),
+        "escalation_phone": contact.get("phone"),
         "taps": guided.get("taps"),
     }
 
@@ -210,22 +235,290 @@ ASSISTANT_TOOL_SPECS: List[Dict[str, Any]] = [
 ]
 
 
+def _detect_language(text: str) -> str:
+    """Detect 'hi' (Devanagari), 'hinglish' (Latin Hindi mix), or 'en'."""
+    if re.search(r"[\u0900-\u097F]", text or ""):
+        return "hi"
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    if len(words & _HINGLISH_MARKERS) >= 1:
+        return "hinglish"
+    return "en"
+
+
 def _extract_suffix_from_text(text: str) -> Optional[str]:
-    """Extract a likely 4-character hex/alphanumeric card suffix from commuter text."""
-    m_full = re.search(r"\bXXXX([0-9A-Fa-f]{4})\b", text or "")
+    """Extract a likely 4-character card suffix from commuter text without matching years/amounts."""
+    raw = text or ""
+    m_full = re.search(r"\bXXXX([0-9A-Za-z]{4})\b", raw, re.IGNORECASE)
     if m_full:
         return m_full.group(1).upper()
-    # Look for 4-char tokens containing at least one digit (avoids ordinary 4-letter English words)
-    for tok in re.findall(r"\b[0-9A-Za-z]{4}\b", text or ""):
-        if any(ch.isdigit() for ch in tok):
-            return tok.upper()
+
+    # Check explicit phrasing like "ending in 1234", "last 4 1234", "card 1234"
+    m_ctx = re.search(
+        r"(?:card|suffix|ending(?:\s+in)?|last\s*4(?:\s*digits|\s*chars|\s*characters)?(?:\s*is|\s*are)?)\s*[:#-]?\s*([0-9A-Za-z]{4})\b",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ctx:
+        cand = m_ctx.group(1).upper()
+        if any(ch.isdigit() for ch in cand):
+            return cand
+
+    # Candidate 4-char tokens with at least one digit, excluding obvious years/rupee amounts
+    candidates: List[str] = []
+    for match in re.finditer(r"\b([0-9A-Za-z]{4})\b", raw):
+        tok = match.group(1).upper()
+        if not any(ch.isdigit() for ch in tok):
+            continue
+        # Skip standalone 4-digit years or currency amounts like "Rs 1000" / "1000 rupees"
+        if tok.isdigit():
+            val = int(tok)
+            before = raw[max(0, match.start() - 6):match.start()].lower()
+            after = raw[match.end():min(len(raw), match.end() + 10)].lower()
+            if (2020 <= val <= 2035) or any(c in before for c in ("rs", "₹", "inr")) or any(
+                c in after for c in ("rs", "rupee", "inr", "pm", "am")
+            ):
+                continue
+        candidates.append(tok)
+
+    if not candidates:
+        return None
+
+    # Prefer a candidate that actually exists in gate_transactions (or contains a hex letter A-F)
+    for cand in candidates:
+        if any(ch.isalpha() for ch in cand):
+            return cand
+    for cand in candidates:
+        diag = diagnose_card(cand)
+        if diag.get("found"):
+            return cand
+    return candidates[0]
+
+
+def _extract_explicit_code(text: str) -> Optional[str]:
+    upper = (text or "").upper()
+    for code in _KNOWN_DECLINE_CODES:
+        if code in upper:
+            return code
     return None
 
 
+def _detect_symptom_code(text: str) -> Tuple[Optional[str], str]:
+    """Map free-text commuter symptom to (decline_code, intent_tag)."""
+    low = (text or "").lower()
+
+    if any(k in low for k in (
+        "refund", "deducted twice", "double deduct", "charged twice", "two deductions", "max fare", "paisa kat", "paise kat"
+    )):
+        if any(k in low for k in ("top up", "top-up", "topup", "recharge", "low balance", "pending")):
+            return "INSUFF_OFFLINE_BAL", "topup_pending"
+        return "INSUFF_OFFLINE_BAL", "refund_double"
+
+    if any(k in low for k in (
+        "brand new", "new card", "naya card", "never used", "first time", "first tap",
+        "pehli baar", "activate", "activation", "not accepted", "transit service", "wallet not created",
+    )):
+        return "SVC_NOT_CREATED", "new_card"
+
+    if any(k in low for k in (
+        "top up", "top-up", "topup", "recharge", "topped up", "low balance",
+        "insufficient", "pending", "balance", "paisa", "paise", "wallet",
+    )):
+        return "INSUFF_OFFLINE_BAL", "topup_pending"
+
+    if any(k in low for k in (
+        "timeout", "timed out", "reader", "beep", "slow", "3-4 times", "tap again",
+        "not reading", "sunlight", "gate error",
+    )):
+        return "READ_TIMEOUT", "reader_timeout"
+
+    if any(k in low for k in ("block", "blocked", "frozen", "deactivated", "hotlist")):
+        return "CARD_BLOCKED", "card_blocked"
+
+    if "qr" in low:
+        return "QR_EXPIRED", "qr_issue"
+
+    if "token" in low:
+        return "TOKEN_INVALID", "token_issue"
+
+    if any(k in low for k in ("nahi chal", "not working", "gate pe", "stopped working", "fail")):
+        return None, "general_card_fail"
+
+    return None, "general"
+
+
+def _format_code_guidance(code: str, lang: str, intent_tag: str) -> Tuple[str, List[str]]:
+    """Build a query-specific reply from SQLite `decline_codes` in English, Hindi, or Hinglish."""
+    info = lookup_decline_code(code)
+    tools = ["lookup_decline_code"]
+    if not info.get("found"):
+        return (
+            f"I could not find details for `{code}`. Please share the last 4 characters of your card so I can check your tap history.",
+            tools,
+        )
+
+    reason_en = info.get("plain_reason_en", "")
+    reason_hi = info.get("plain_reason_hi", "")
+    fix = info.get("commuter_fix", "")
+    owner = info.get("owner", "SMRC")
+
+    if lang == "hi":
+        body = f"**{code}** ({owner}): {reason_hi or reason_en}"
+        ask = "अपना विशिष्ट कार्ड जांचने के लिए कृपया कार्ड के **अंतिम 4 अक्षर (last 4 characters)** बताएं (जैसे `C055` या `52D0`)।"
+        return f"{body}\n\n{ask}", tools
+
+    if lang == "hinglish":
+        hints = {
+            "SVC_NOT_CREATED": "Naye NCMC card ka offline transit wallet pehli baar counter ya top-up machine (TOM) par ek baar activate karna padta hai.",
+            "INSUFF_OFFLINE_BAL": "Agar aapne online top-up kiya hai, toh aapka paisa safe hai — bas card chip par sync hone ke liye station ke balance-update / top-up terminal par ek baar tap karna hoga.",
+            "READ_TIMEOUT": "Yeh card ki galti nahi hai — gate reader timeout ki wajah se hota hai. Pass wale gate (prefer A-4.0 G1/G2) par try karein.",
+            "CARD_BLOCKED": "Yeh card aapke issuing bank ne block kiya hai. Bank ko call karke unblock karayein; abhi ke liye QR ya token ticket le sakte hain.",
+            "QR_EXPIRED": "QR ticket expire ho gaya hai — SMRC app mein naya QR generate karein.",
+            "TOKEN_INVALID": "Token invalid ho gaya hai — ticket counter par swap karwa lein.",
+        }
+        hint = hints.get(code, f"{reason_en} {fix}")
+        return (
+            f"**{code}** ({owner}): {hint}\n\n"
+            "Apne card ka exact status check karne ke liye, kripya card ke **last 4 characters** (jaise `C055` ya `52D0`) bhejein.",
+            tools,
+        )
+
+    # English
+    extra_note = ""
+    if intent_tag == "topup_pending":
+        extra_note = " If you recharged online recently, your money is safe — online top-ups sync to the card chip only when you tap at a balance-update / top-up point."
+    elif intent_tag == "new_card":
+        extra_note = " New NCMC cards need a one-time offline transit wallet activation at the station ticket counter or TOM before gates will accept them."
+    elif intent_tag == "refund_double":
+        extra_note = " If money was deducted twice or an online top-up didn't sync, share your card's last 4 characters so I can check your taps and log a case if needed."
+
+    return (
+        f"**{code}** (Owner: {owner}): {reason_en} {fix}{extra_note}\n\n"
+        "To check your specific card's tap history, please share the **last 4 characters** (for example, `C055` or `52D0`).",
+        tools,
+    )
+
+
+def _format_card_followup(guided: Dict[str, Any], text: str, lang: str) -> Tuple[str, List[str]]:
+    """Answer a specific follow-up or lookup query for a diagnosed card."""
+    low = (text or "").lower()
+    tools = ["get_card_status"]
+    card_ref = guided.get("card_ref")
+    verdict = guided.get("verdict")
+    code = guided.get("latest_decline_code")
+    bank = guided.get("issuer_bank") or "Unknown bank"
+    station = guided.get("latest_station") or "Unknown station"
+    gate = guided.get("latest_gate") or "N/A"
+    firmware = guided.get("latest_firmware") or "N/A"
+    bal = guided.get("latest_balance_inr")
+    fare = guided.get("latest_fare_inr")
+    flags = guided.get("flags") or {}
+    pending = flags.get("online_topup_pending") == 1
+    contact = guided.get("escalation_contact") or {}
+    sla = contact.get("sla_hours", 24)
+    owner = guided.get("owner", "SMRC")
+    taps = guided.get("taps") or []
+
+    # 1. User asks specifically about last taps / history / station / gate
+    if any(k in low for k in ("tap", "history", "last 5", "recent", "station", "gate", "when", "kahan", "kab")):
+        if not taps:
+            return f"No gate taps were recorded for card `{card_ref}`.", tools
+        lines = [f"Last {len(taps)} tap(s) for `{card_ref}` ({bank}):"]
+        for t in taps:
+            code_str = f" (`{t['decline_code']}`)" if t.get("decline_code") else ""
+            lines.append(f"- {t['time']} — {t['station']} `{t['gate']}` ({t['firmware']}): **{t['result']}**{code_str}")
+        return "\n".join(lines), tools
+
+    # 2. User asks specifically about balance / fare / pending top-up amount
+    if any(k in low for k in ("balance", "fare", "rupee", "amount", "kitna", "paisa", "paise")) and any(
+        k in low for k in ("what", "check", "kitna", "show", "my", "card", "tera", "mera", "is")
+    ):
+        bal_str = f"₹{bal:.0f}" if bal is not None else "N/A"
+        fare_str = f"₹{fare:.0f}" if fare is not None else "N/A"
+        pend_str = "Yes (`online_topup_pending = 1` — money is safe, tap at a top-up point to sync)" if pending else "No"
+        return (
+            f"Card `{card_ref}` ({bank}) latest tap at **{station}** (`{gate}`):\n"
+            f"- Offline chip balance: **{bal_str}** | Fare: **{fare_str}**\n"
+            f"- Online top-up pending: {pend_str}",
+            tools,
+        )
+
+    # 3. User asks about SLA, contact, phone, escalation owner
+    if any(k in low for k in ("sla", "contact", "phone", "call", "who", "owner", "escalat", "kitne ghante", "kisko", "hours")):
+        return (
+            f"For card `{card_ref}` (`{code or verdict}`), the responsible owner is **{owner}**.\n"
+            f"- Escalation desk: **{contact.get('name', 'SMRC Support')}** (`{contact.get('phone', 'N/A')}`)\n"
+            f"- Review SLA: within **{sla} hours**.",
+            tools,
+        )
+
+    # 4. User asks why / meaning of decline code
+    if code and any(k in low for k in ("why", "kyun", "kyu", "reason", "mean", "explain", "kya hai", "code")):
+        dc = lookup_decline_code(code)
+        tools.append("lookup_decline_code")
+        reason = dc.get("plain_reason_hi") if lang == "hi" else dc.get("plain_reason_en")
+        fix = dc.get("commuter_fix", "")
+        return (
+            f"Card `{card_ref}` failed at **{station}** (`{gate}`, `{firmware}`) with `{code}` (Owner: {owner}):\n"
+            f"{reason} {fix}",
+            tools,
+        )
+
+    # 5. Default tailored diagnosis in matching language
+    script = guided.get("commuter_script") or {}
+    if lang == "hi":
+        msg = script.get("hi") or script.get("en", "")
+        code_part = f" (`{code}`)" if code else ""
+        return (
+            f"कार्ड `{card_ref}` ({bank}) की जांच — **{verdict}**{code_part} ({station}, `{gate}`):\n"
+            f"{msg}\n(जिम्मेदार टीम: {owner}; SLA: {sla} घंटे)",
+            tools,
+        )
+
+    msg = script.get("en", "")
+    code_part = f" (`{code}`)" if code else ""
+    return (
+        f"Card `{card_ref}` ({bank}) diagnosis at **{station}** (`{gate}`): **{verdict}**{code_part}.\n"
+        f"{msg} (Owner: {owner}; escalation SLA if needed: {sla} hours.)",
+        tools,
+    )
+
+
 def _template_assistant_reply(text: str, history: List[Dict[str, str]]) -> Dict[str, Any]:
-    """Deterministic English fallback reply built from diagnose_card when no LLM is configured."""
-    suffix = _extract_suffix_from_text(text)
-    if not suffix:
+    """Query-aware deterministic fallback reply using only card lookup, decline codes, and case logging."""
+    clean_text = (text or "").strip()
+    lang = _detect_language(clean_text)
+    explicit_code = _extract_explicit_code(clean_text)
+    symptom_code, intent_tag = _detect_symptom_code(clean_text)
+
+    lower_t = clean_text.lower()
+    did_not_work = any(
+        phrase in lower_t
+        for phrase in (
+            "didn't work", "did not work", "not working still", "still failing",
+            "nahi chala", "still failed", "raise case", "raise a case",
+            "file complaint", "log complaint", "escalate", "open ticket",
+        )
+    )
+
+    # Check if user explicitly asks about a decline code (e.g. "What is READ_TIMEOUT?") without naming a new card
+    suffix_in_msg = _extract_suffix_from_text(clean_text)
+    if explicit_code and not suffix_in_msg and not did_not_work:
+        reply, tools_used = _format_code_guidance(explicit_code, lang, intent_tag)
+        return {"reply": reply, "tools_used": tools_used, "provider_used": "template"}
+
+    # Check if user is asking a general symptom question without mentioning a card suffix
+    # (even if an earlier turn had a suffix, only reuse history suffix for card-specific follow-ups or escalations)
+    suffix = suffix_in_msg
+    is_followup_to_prev_card = any(
+        k in lower_t
+        for k in (
+            "tap", "history", "last", "station", "gate", "balance", "fare",
+            "sla", "contact", "phone", "owner", "bank", "why", "kyun", "kyu",
+            "explain", "hindi", "my card", "this card", "that card", "same card",
+        )
+    ) or did_not_work
+
+    if not suffix and (is_followup_to_prev_card or not (symptom_code or explicit_code)):
         for turn in reversed(history):
             if turn.get("role") == "user":
                 suffix = _extract_suffix_from_text(turn.get("text", ""))
@@ -233,49 +526,71 @@ def _template_assistant_reply(text: str, history: List[Dict[str, str]]) -> Dict[
                     break
 
     if not suffix:
+        if did_not_work:
+            return {
+                "reply": (
+                    "I can log an escalation case right away. Please share the **last 4 characters** of your NCMC card "
+                    "(e.g. `C055` or `52D0`) along with what happened at the gate."
+                ),
+                "tools_used": [],
+                "provider_used": "template",
+            }
+        if symptom_code:
+            reply, tools_used = _format_code_guidance(symptom_code, lang, intent_tag)
+            return {"reply": reply, "tools_used": tools_used, "provider_used": "template"}
+
+        if lang == "hi":
+            return {
+                "reply": (
+                    "मैं आपके NCMC कार्ड की समस्या तुरंत जांच सकता हूँ। कार्ड बंद होने के मुख्य कारण नए कार्ड का वॉलेट सक्रिय न होना, "
+                    "ऑनलाइन टॉप-अप का चिप पर सिंक न होना, या गेट रीडर टाइमआउट होते हैं।\n\n"
+                    "सटीक जांच के लिए कृपया अपने कार्ड के **अंतिम 4 अक्षर (last 4 characters)** बताएं (जैसे `C055` या `52D0`)।"
+                ),
+                "tools_used": [],
+                "provider_used": "template",
+            }
+        if lang == "hinglish":
+            return {
+                "reply": (
+                    "Main aapke NCMC card ki issue abhi check kar sakta hoon. Gate pe card na chalne ke aam reasons hain: "
+                    "(1) naya card abhi counter/TOM par activate nahi hua, (2) online top-up chip par sync hona baaki hai, ya (3) gate reader timeout.\n\n"
+                    "Exact status batane ke liye kripya apne card ke **last 4 characters** (jaise `C055` ya `52D0`) share karein."
+                ),
+                "tools_used": [],
+                "provider_used": "template",
+            }
         return {
             "reply": (
-                "I can check your NCMC card right away. Please share the last 4 characters "
-                "printed or shown for your card (for example, C055 or 52D0)."
+                "I can help diagnose NCMC gate issues (new card activation, pending online top-ups, reader timeouts, or bank blocks). "
+                "Tell me what happened at the gate or share the **last 4 characters** of your card (for example, `C055` or `52D0`)."
             ),
             "tools_used": [],
             "provider_used": "template",
         }
 
-    # Check if user reports the fix did not work
-    lower_t = (text or "").lower()
-    did_not_work = any(
-        phrase in lower_t
-        for phrase in ("didn't work", "did not work", "not working", "still failing", "nahi chala", "still failed")
-    )
-
     diag = diagnose_card(suffix)
     if not diag.get("found"):
         return {
-            "reply": f"I could not find an NCMC card ending in {suffix}. Please double-check the last 4 characters.",
+            "reply": f"I could not find an NCMC card ending in `{suffix}` in the loaded transit records. Please double-check the last 4 characters.",
             "tools_used": ["get_card_status"],
             "provider_used": "template",
         }
 
     if diag.get("multiple_matches"):
         return {
-            "reply": f"Multiple cards end in {suffix}: {', '.join(diag['matches'])}. Please specify the full masked reference.",
+            "reply": f"Multiple cards end in `{suffix}`: {', '.join(diag['matches'])}. Please specify the full masked reference.",
             "tools_used": ["get_card_status"],
             "provider_used": "template",
         }
 
     guided = build_station_guidance(diag)
-    verdict = guided.get("verdict")
     code = guided.get("latest_decline_code")
-    script_en = (guided.get("commuter_script") or {}).get("en", "")
-    contact = guided.get("escalation_contact") or {}
-    sla = contact.get("sla_hours", 24)
-    owner = guided.get("owner", "SMRC")
+    verdict = guided.get("verdict")
 
-    if did_not_work and history:
+    if did_not_work and (history or "raise" in lower_t or "complaint" in lower_t or "escalat" in lower_t):
         case = raise_case(
             card_suffix=suffix,
-            summary=f"Commuter reported fix did not work for card {guided['card_ref']} ({code or verdict}).",
+            summary=f"Commuter reported issue unresolved for card {guided['card_ref']} ({code or verdict}): {clean_text[:180]}",
             category=code or "UNRESOLVED",
         )
         return {
@@ -288,14 +603,10 @@ def _template_assistant_reply(text: str, history: List[Dict[str, str]]) -> Dict[
             "provider_used": "template",
         }
 
-    code_part = f" (`{code}`)" if code else ""
-    reply = (
-        f"Card `{guided['card_ref']}` diagnosis: **{verdict}**{code_part}. "
-        f"{script_en} (Owner: {owner}; escalation SLA if needed: {sla} hours.)"
-    )
+    reply, tools_used = _format_card_followup(guided, clean_text, lang)
     return {
         "reply": reply,
-        "tools_used": ["get_card_status"],
+        "tools_used": tools_used,
         "diagnosis": guided,
         "provider_used": "template",
     }
@@ -309,8 +620,23 @@ def _execute_assistant_tool(tool_name: str, tool_args: Dict[str, Any]) -> Dict[s
     return fn(**tool_args)
 
 
+def _extract_gemini_tools_used(chat: Any) -> List[str]:
+    """Inspect Gemini AFC chat history for tool function call names."""
+    used: List[str] = []
+    try:
+        for msg in chat.get_history():
+            for part in getattr(msg, "parts", None) or []:
+                fc = getattr(part, "function_call", None)
+                name = getattr(fc, "name", None) if fc is not None else None
+                if name and name not in used:
+                    used.append(name)
+    except Exception:
+        pass
+    return used
+
+
 def handle_assistant_message(session_id: str, text: str) -> Dict[str, Any]:
-    """Process one commuter message using active provider (Anthropic effort='low') or template fallback."""
+    """Process one commuter message using active provider (Anthropic effort='low') with failover or smart fallback."""
     clean_sid = (session_id or "default_assistant").strip()
     clean_text = (text or "").strip()
     if not clean_text:
@@ -333,62 +659,79 @@ def handle_assistant_message(session_id: str, text: str) -> Dict[str, Any]:
         provider_used = "template"
         extra: Dict[str, Any] = {}
 
-        if provider == "gemini" and analyst_agent.is_configured and GENAI_AVAILABLE:
-            try:
-                client = analyst_agent.get_client()
-                if client is not None:
-                    config = types.GenerateContentConfig(
-                        tools=ASSISTANT_TOOLS,
-                        system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
-                        temperature=0.2,
-                    )
-                    chat = client.chats.create(model=analyst_agent.model_name, config=config)
-                    ctx_lines = [f"{h['role']}: {h['text']}" for h in sanitized_history]
-                    prompt_msg = ("\n".join(ctx_lines) + "\nuser: " + sanitized_text) if ctx_lines else sanitized_text
-                    resp = chat.send_message(prompt_msg)
-                    reply_text = (getattr(resp, "text", "") or "").strip()
-                    if reply_text:
-                        provider_used = "gemini"
-            except Exception as exc:
-                logger.warning("Assistant Gemini call failed (%s); falling back.", exc)
+        def _try_gemini() -> Tuple[str, List[str]]:
+            if not (analyst_agent.is_configured and GENAI_AVAILABLE):
+                raise RuntimeError("Gemini unavailable")
+            client = analyst_agent.get_client()
+            if client is None:
+                raise RuntimeError("Gemini client unavailable")
+            config = types.GenerateContentConfig(
+                tools=ASSISTANT_TOOLS,
+                system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
+                temperature=0.2,
+            )
+            chat = client.chats.create(model=analyst_agent.model_name, config=config)
+            ctx_lines = [f"{h['role']}: {h['text']}" for h in sanitized_history]
+            prompt_msg = ("\n".join(ctx_lines) + "\nuser: " + sanitized_text) if ctx_lines else sanitized_text
+            resp = chat.send_message(prompt_msg)
+            out = (getattr(resp, "text", "") or "").strip()
+            used = _extract_gemini_tools_used(chat)
+            if not out and used:
+                follow = chat.send_message("Summarize the answer clearly for the commuter using only the tool results.")
+                out = (getattr(follow, "text", "") or "").strip()
+            return out, used
 
-        elif provider == "openai" and analyst_agent.is_openai_configured:
-            try:
-                reply_text, act = analyst_agent.openai_client.execute_reasoning_loop(
-                    system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
-                    user_prompt=sanitized_text,
-                    history=sanitized_history,
-                    tool_executor=_execute_assistant_tool,
-                    tools=to_openai_tools(ASSISTANT_TOOL_SPECS),
-                    max_steps=6,
-                )
-                tools_used = [a["tool"] for a in act]
-                if reply_text:
-                    provider_used = "openai"
-            except Exception as exc:
-                logger.warning("Assistant OpenAI call failed (%s); falling back.", exc)
+        def _try_openai() -> Tuple[str, List[str]]:
+            if not analyst_agent.is_openai_configured:
+                raise RuntimeError("OpenAI unavailable")
+            out, act = analyst_agent.openai_client.execute_reasoning_loop(
+                system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
+                user_prompt=sanitized_text,
+                history=sanitized_history,
+                tool_executor=_execute_assistant_tool,
+                tools=to_openai_tools(ASSISTANT_TOOL_SPECS),
+                max_steps=6,
+            )
+            return (out or "").strip(), [a["tool"] for a in act]
 
-        elif provider == "anthropic" and analyst_agent.is_anthropic_configured:
-            try:
-                # Override effort to 'low' specifically for the commuter assistant route
-                low_effort_client = AnthropicAnalystClient(
-                    api_key=analyst_agent.anthropic_client.api_key,
-                    model=analyst_agent.anthropic_model,
-                    effort="low",
-                )
-                reply_text, act = low_effort_client.execute_reasoning_loop(
-                    system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
-                    user_prompt=sanitized_text,
-                    history=sanitized_history,
-                    tool_executor=_execute_assistant_tool,
-                    tools=to_anthropic_tools(ASSISTANT_TOOL_SPECS),
-                    max_steps=6,
-                )
-                tools_used = [a["tool"] for a in act]
-                if reply_text:
-                    provider_used = "anthropic"
-            except Exception as exc:
-                logger.warning("Assistant Anthropic call failed (%s); falling back.", exc)
+        def _try_anthropic() -> Tuple[str, List[str]]:
+            if not analyst_agent.is_anthropic_configured:
+                raise RuntimeError("Anthropic unavailable")
+            low_effort_client = AnthropicAnalystClient(
+                api_key=analyst_agent.anthropic_client.api_key,
+                model=analyst_agent.anthropic_model,
+                effort="low",
+            )
+            out, act = low_effort_client.execute_reasoning_loop(
+                system_instruction=SYSTEM_INSTRUCTION_ASSISTANT,
+                user_prompt=sanitized_text,
+                history=sanitized_history,
+                tool_executor=_execute_assistant_tool,
+                tools=to_anthropic_tools(ASSISTANT_TOOL_SPECS),
+                max_steps=6,
+            )
+            return (out or "").strip(), [a["tool"] for a in act]
+
+        runners = {
+            "gemini": _try_gemini,
+            "openai": _try_openai,
+            "anthropic": _try_anthropic,
+        }
+
+        if provider in runners:
+            order = [provider]
+            if analyst_agent.enable_failover:
+                order.extend(p for p in ("gemini", "openai", "anthropic") if p != provider)
+            for cand in order:
+                try:
+                    cand_reply, cand_tools = runners[cand]()
+                    if cand_reply:
+                        reply_text = cand_reply
+                        tools_used = cand_tools
+                        provider_used = cand
+                        break
+                except Exception as exc:
+                    logger.warning("Assistant %s call failed (%s).", cand, exc)
 
         if not reply_text:
             fb = _template_assistant_reply(clean_text, history)
@@ -415,7 +758,7 @@ def handle_assistant_message(session_id: str, text: str) -> Dict[str, Any]:
 
 
 def classify_station_problem(text: str) -> Dict[str, Any]:
-    """Stretch helper: scrub free-text via PrivacyVault and classify likely decline_code."""
+    """Scrub free-text via PrivacyVault and classify likely decline_code across active LLM or DB-backed rules."""
     clean_text = (text or "").strip()
     if not clean_text:
         raise ValueError("Problem description cannot be empty.")
@@ -423,50 +766,58 @@ def classify_station_problem(text: str) -> Dict[str, Any]:
     vault = PrivacyVault(session_id="station_classify")
     scrubbed = vault.tokenize_text(clean_text, source="station_classify")
 
-    # Deterministic keyword baseline
+    # Deterministic keyword baseline (order matters: specific activation/top-up/block/QR before generic gate/beep)
     low = scrubbed.lower()
-    if any(k in low for k in ("new card", "never used", "not created", "service", "first time", "pehli baar")):
-        guess = ("SVC_NOT_CREATED", "Card offline transit wallet/service likely needs one-time activation at a counter or TOM.")
-    elif any(k in low for k in ("topup", "top-up", "recharged online", "pending", "app shows", "balance")):
-        guess = ("INSUFF_OFFLINE_BAL", "Chip offline balance is low or a pending online top-up has not been tapped onto the card.")
-    elif any(k in low for k in ("timeout", "reader", "gate", "slow", "beep", "sunlight")):
-        guess = ("READ_TIMEOUT", "Gate reader timed out before finishing card read; try an adjacent A-4.0 gate.")
-    elif any(k in low for k in ("block", "frozen", "bank block")):
-        guess = ("CARD_BLOCKED", "Card appears blocked by the issuing bank.")
+    if any(k in low for k in (
+        "brand new", "new card", "naya card", "never used", "not created", "transit service",
+        "first time", "first tap", "pehli baar", "activate", "wallet not",
+    )):
+        code_guess = "SVC_NOT_CREATED"
+    elif any(k in low for k in (
+        "topup", "top-up", "top up", "recharged", "online", "pending", "app shows", "balance", "paisa kat", "low bal",
+    )):
+        code_guess = "INSUFF_OFFLINE_BAL"
+    elif any(k in low for k in ("block", "blocked", "frozen", "bank block", "hotlist")):
+        code_guess = "CARD_BLOCKED"
     elif "qr" in low:
-        guess = ("QR_EXPIRED", "QR ticket expired or could not be scanned.")
+        code_guess = "QR_EXPIRED"
     elif "token" in low:
-        guess = ("TOKEN_INVALID", "Single-journey token invalid; swap at the counter.")
+        code_guess = "TOKEN_INVALID"
+    elif any(k in low for k in ("timeout", "reader", "gate", "slow", "beep", "sunlight", "read error")):
+        code_guess = "READ_TIMEOUT"
     else:
-        guess = ("INSUFF_OFFLINE_BAL", "Most likely insufficient offline wallet balance on the card chip.")
+        code_guess = "INSUFF_OFFLINE_BAL"
 
-    # Optional active LLM refinement (strictly from scrubbed text)
-    if analyst_agent.provider == "gemini" and analyst_agent.is_configured and GENAI_AVAILABLE:
+    dc_info = lookup_decline_code(code_guess)
+    fallback_reason = (
+        f"{dc_info['plain_reason_en']} Action: {dc_info['staff_action']}"
+        if dc_info.get("found")
+        else "Most likely insufficient offline wallet balance on the card chip."
+    )
+
+    prompt = (
+        "Pick the single most likely SMRC decline_code from "
+        "[SVC_NOT_CREATED, INSUFF_OFFLINE_BAL, READ_TIMEOUT, CARD_BLOCKED, QR_EXPIRED, TOKEN_INVALID, SMRC_LOW_BAL] "
+        "for this staff problem description and reply as JSON {\"decline_code\": ..., \"reason\": ...} "
+        "with a concise one-line reason:\n\n" + scrubbed
+    )
+    raw, src = analyst_agent._generate_plain_text(prompt, max_tokens=256)
+    if raw:
         try:
-            client = analyst_agent.get_client()
-            if client is not None:
-                prompt = (
-                    "Pick the single most likely SMRC decline_code from "
-                    "[SVC_NOT_CREATED, INSUFF_OFFLINE_BAL, READ_TIMEOUT, CARD_BLOCKED, QR_EXPIRED, TOKEN_INVALID, SMRC_LOW_BAL] "
-                    "for this staff problem description and reply as JSON {\"decline_code\": ..., \"reason\": ...} "
-                    "with a one-line reason:\n\n" + scrubbed
-                )
-                resp = client.models.generate_content(model=analyst_agent.model_name, contents=prompt)
-                raw = (getattr(resp, "text", "") or "").strip()
-                m = re.search(r"\{.*\}", raw, re.DOTALL)
-                if m:
-                    parsed = json.loads(m.group(0))
-                    if parsed.get("decline_code") and parsed.get("reason"):
-                        return {
-                            "decline_code": str(parsed["decline_code"]).strip().upper(),
-                            "reason": str(parsed["reason"]).strip(),
-                            "source": "gemini",
-                        }
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            if m:
+                parsed = json.loads(m.group(0))
+                if parsed.get("decline_code") and parsed.get("reason"):
+                    return {
+                        "decline_code": str(parsed["decline_code"]).strip().upper(),
+                        "reason": str(parsed["reason"]).strip(),
+                        "source": src or analyst_agent.provider,
+                    }
         except Exception:
             pass
 
     return {
-        "decline_code": guess[0],
-        "reason": guess[1],
+        "decline_code": code_guess,
+        "reason": fallback_reason,
         "source": "rules",
     }

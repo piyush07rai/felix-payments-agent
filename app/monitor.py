@@ -4,11 +4,12 @@ All metrics, quantiles, rates, and anomaly flags are computed deterministically 
 No LLM is invoked in this module.
 """
 
+import json
 import re
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.database import get_connection, get_db_path, get_gate_transaction_count
+from app.database import get_connection, get_db_path, get_gate_transaction_count, get_metadata
 
 ANOMALY_COHORT_DIMENSIONS: Tuple[str, ...] = (
     "gate_id",
@@ -115,18 +116,37 @@ def _compute_fleet_summary(conn: Any, media: str = "NCMC") -> Dict[str, Any]:
     }
 
 
-def gate_health(media: str = "NCMC") -> Dict[str, Any]:
+def _build_media_station_where(media: str = "NCMC", station: Optional[str] = None) -> Tuple[str, List[Any]]:
+    """Build SQL WHERE clause and bound params for optional media and station filters."""
+    clauses: List[str] = []
+    params: List[Any] = []
+    clean_media = (media or "NCMC").strip()
+    if clean_media.upper() != "ALL":
+        clauses.append("media_type = ?")
+        params.append(clean_media)
+    if station and station.strip().upper() != "ALL":
+        clauses.append("station = ?")
+        params.append(station.strip())
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
+
+def gate_health(media: str = "NCMC", station: Optional[str] = None) -> Dict[str, Any]:
     """Return per-gate health metrics (taps, declines, decline_rate, per-decline_code rates)."""
     db_path = get_db_path()
     if not db_path.exists() or get_gate_transaction_count() == 0:
-        return {"ready": False, "media": media, "summary": {}, "gates": []}
+        return {"ready": False, "media": media, "station": station, "summary": {}, "gates": []}
+
+    where_sql, params = _build_media_station_where(media=media, station=station)
+    code_where = f"{where_sql} AND decline_code IS NOT NULL AND TRIM(decline_code) != ''" if where_sql else "WHERE decline_code IS NOT NULL AND TRIM(decline_code) != ''"
+    summary_media = "NCMC" if (media or "NCMC").strip().upper() == "ALL" else media
 
     with get_connection(read_only=True) as conn:
-        summary = _compute_fleet_summary(conn, media=media)
+        summary = _compute_fleet_summary(conn, media=summary_media)
         fleet_threshold_2x = round(summary["overall_fleet_decline_rate"] * 2.0, 2)
 
         gate_rows = conn.execute(
-            """
+            f"""
             SELECT
                 gate_id,
                 station,
@@ -135,21 +155,21 @@ def gate_health(media: str = "NCMC") -> Dict[str, Any]:
                 COUNT(*) AS taps,
                 SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines
             FROM gate_transactions
-            WHERE media_type = ?
+            {where_sql}
             GROUP BY gate_id, station, gate_vendor, gate_firmware
             ORDER BY (1.0 * SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*)) DESC, taps DESC;
             """,
-            (media,),
+            params,
         ).fetchall()
 
         code_rows = conn.execute(
-            """
+            f"""
             SELECT gate_id, decline_code, COUNT(*) AS cnt
             FROM gate_transactions
-            WHERE media_type = ? AND decline_code IS NOT NULL AND TRIM(decline_code) != ''
+            {code_where}
             GROUP BY gate_id, decline_code;
             """,
-            (media,),
+            params,
         ).fetchall()
 
     codes_by_gate: Dict[str, Dict[str, int]] = {}
@@ -184,52 +204,60 @@ def gate_health(media: str = "NCMC") -> Dict[str, Any]:
     return {
         "ready": True,
         "media": media,
+        "station": station,
         "fleet_threshold_2x": fleet_threshold_2x,
         "summary": summary,
         "gates": gates,
     }
 
 
-def firmware_health(media: str = "NCMC") -> Dict[str, Any]:
+def firmware_health(media: str = "NCMC", station: Optional[str] = None) -> Dict[str, Any]:
     """Return per-firmware health metrics plus median and p10 tap_duration_ms for SUCCESS and READ_TIMEOUT."""
     db_path = get_db_path()
     if not db_path.exists() or get_gate_transaction_count() == 0:
-        return {"ready": False, "media": media, "firmware": []}
+        return {"ready": False, "media": media, "station": station, "firmware": []}
+
+    where_sql, params = _build_media_station_where(media=media, station=station)
+    code_where = f"{where_sql} AND decline_code IS NOT NULL AND TRIM(decline_code) != ''" if where_sql else "WHERE decline_code IS NOT NULL AND TRIM(decline_code) != ''"
+    dur_where = (
+        f"{where_sql} AND tap_duration_ms IS NOT NULL AND (result = 'SUCCESS' OR decline_code = 'READ_TIMEOUT')"
+        if where_sql
+        else "WHERE tap_duration_ms IS NOT NULL AND (result = 'SUCCESS' OR decline_code = 'READ_TIMEOUT')"
+    )
 
     with get_connection(read_only=True) as conn:
         fw_rows = conn.execute(
-            """
+            f"""
             SELECT
                 gate_firmware,
                 gate_vendor,
                 COUNT(*) AS taps,
                 SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines
             FROM gate_transactions
-            WHERE media_type = ?
+            {where_sql}
             GROUP BY gate_firmware, gate_vendor
             ORDER BY (1.0 * SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*)) DESC;
             """,
-            (media,),
+            params,
         ).fetchall()
 
         code_rows = conn.execute(
-            """
+            f"""
             SELECT gate_firmware, decline_code, COUNT(*) AS cnt
             FROM gate_transactions
-            WHERE media_type = ? AND decline_code IS NOT NULL AND TRIM(decline_code) != ''
+            {code_where}
             GROUP BY gate_firmware, decline_code;
             """,
-            (media,),
+            params,
         ).fetchall()
 
         dur_rows = conn.execute(
-            """
+            f"""
             SELECT gate_firmware, result, decline_code, tap_duration_ms
             FROM gate_transactions
-            WHERE media_type = ? AND tap_duration_ms IS NOT NULL
-              AND (result = 'SUCCESS' OR decline_code = 'READ_TIMEOUT');
+            {dur_where};
             """,
-            (media,),
+            params,
         ).fetchall()
 
     codes_by_fw: Dict[str, Dict[str, int]] = {}
@@ -276,25 +304,28 @@ def firmware_health(media: str = "NCMC") -> Dict[str, Any]:
     }
 
 
-def hourly_trend(media: str = "NCMC") -> Dict[str, Any]:
+def hourly_trend(media: str = "NCMC", station: Optional[str] = None) -> Dict[str, Any]:
     """Return decline rate by hour of day split into peak (07-10, 17-20) vs off-peak."""
     db_path = get_db_path()
     if not db_path.exists() or get_gate_transaction_count() == 0:
-        return {"ready": False, "media": media, "hourly": [], "peak": {}, "off_peak": {}}
+        return {"ready": False, "media": media, "station": station, "hourly": [], "peak": {}, "off_peak": {}}
+
+    where_sql, params = _build_media_station_where(media=media, station=station)
+    hour_where = f"{where_sql} AND hour IS NOT NULL" if where_sql else "WHERE hour IS NOT NULL"
 
     with get_connection(read_only=True) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 hour,
                 COUNT(*) AS taps,
                 SUM(CASE WHEN result = 'DECLINED' THEN 1 ELSE 0 END) AS declines
             FROM gate_transactions
-            WHERE media_type = ? AND hour IS NOT NULL
+            {hour_where}
             GROUP BY hour
             ORDER BY hour ASC;
             """,
-            (media,),
+            params,
         ).fetchall()
 
     hourly: List[Dict[str, Any]] = []
@@ -546,5 +577,322 @@ def build_anomaly_evidence_pack(anomaly: Dict[str, Any]) -> Dict[str, Any]:
         "tap_duration_distribution_ms": {
             "success": _duration_stats(dur_success),
             "cohort_decline": _duration_stats(dur_code),
+        },
+    }
+
+
+_CLEAN_MEDIA_SQL = """
+    CASE
+        WHEN LOWER(TRIM(COALESCE(media_type, ''))) IN (
+            'ncmc', 'ncmc card', 'rupay ncmc', 'rupay-ncmc',
+            'rupay_ncmc', 'rupay ncmc card', 'ncmc (rupay)', 'mcmc'
+        ) THEN 'NCMC'
+        WHEN LOWER(TRIM(COALESCE(media_type, ''))) IN ('qr', 'qr app', 'qr (app)', 'qr code') THEN 'QR (App)'
+        WHEN LOWER(TRIM(COALESCE(media_type, ''))) IN ('smrc', 'smrc card') THEN 'SMRC Card'
+        WHEN LOWER(TRIM(COALESCE(media_type, ''))) = 'token' THEN 'Token'
+        ELSE COALESCE(NULLIF(TRIM(media_type), ''), 'Unknown')
+    END
+"""
+
+
+def overview_transit_analytics() -> Dict[str, Any]:
+    """Compute Overview transit KPIs and the 6 diagnostic chart series from gate_transactions."""
+    db_path = get_db_path()
+    total_gate_taps = get_gate_transaction_count() if db_path.exists() else 0
+    if total_gate_taps == 0:
+        return {
+            "dataset_loaded": False,
+            "transaction_count": 0,
+            "gate_transaction_count": 0,
+            "message": "No transit gate dataset loaded. Upload an SMRC .xlsx workbook to begin.",
+            "metrics": None,
+            "charts": None,
+        }
+
+    with get_connection(read_only=True) as conn:
+        # Check whether any uncleaned media_type strings exist directly in SQLite
+        raw_media_rows = conn.execute(
+            "SELECT media_type, COUNT(*) AS cnt FROM gate_transactions GROUP BY media_type;"
+        ).fetchall()
+        raw_variants = {str(r["media_type"]): int(r["cnt"]) for r in raw_media_rows if r["media_type"]}
+
+        # 1. Decline rate by cleaned media type (NCMC, QR (App), SMRC Card, Token)
+        media_rows = conn.execute(
+            f"""
+            SELECT
+                {_CLEAN_MEDIA_SQL} AS clean_media,
+                COUNT(*) AS taps,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED' THEN 1 ELSE 0 END) AS declines,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(result, ''))) = 'SUCCESS' THEN 1 ELSE 0 END) AS successes
+            FROM gate_transactions
+            GROUP BY clean_media
+            ORDER BY (1.0 * SUM(CASE WHEN UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED' THEN 1 ELSE 0 END) / COUNT(*)) DESC, taps DESC;
+            """
+        ).fetchall()
+
+        decline_by_media: List[Dict[str, Any]] = []
+        tot_taps = 0
+        tot_decl = 0
+        tot_succ = 0
+        ncmc_taps = ncmc_decl = ncmc_succ = 0
+        other_taps = other_decl = 0
+
+        for r in media_rows:
+            mt = str(r["clean_media"])
+            taps = int(r["taps"] or 0)
+            decl = int(r["declines"] or 0)
+            succ = int(r["successes"] or 0)
+            d_rate = round(100.0 * decl / taps, 2) if taps else 0.0
+            s_rate = round(100.0 * succ / taps, 2) if taps else 0.0
+            decline_by_media.append({
+                "media_type": mt,
+                "taps": taps,
+                "declines": decl,
+                "successes": succ,
+                "decline_rate": d_rate,
+                "success_rate": s_rate,
+            })
+            tot_taps += taps
+            tot_decl += decl
+            tot_succ += succ
+            if mt == "NCMC":
+                ncmc_taps += taps
+                ncmc_decl += decl
+                ncmc_succ += succ
+            else:
+                other_taps += taps
+                other_decl += decl
+
+        # 2. Declines by code (count)
+        code_meta = {
+            str(r["code"]).upper(): {"owner": r["owner"], "media": r["media"]}
+            for r in conn.execute("SELECT code, owner, media FROM decline_codes;").fetchall()
+        }
+        code_rows = conn.execute(
+            """
+            SELECT
+                UPPER(TRIM(decline_code)) AS decline_code,
+                COUNT(*) AS cnt
+            FROM gate_transactions
+            WHERE UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED'
+              AND decline_code IS NOT NULL
+              AND TRIM(decline_code) != ''
+            GROUP BY UPPER(TRIM(decline_code))
+            ORDER BY cnt DESC, decline_code ASC;
+            """
+        ).fetchall()
+        declines_by_code = [
+            {
+                "decline_code": str(r["decline_code"]),
+                "count": int(r["cnt"] or 0),
+                "share_of_declines_pct": round(100.0 * int(r["cnt"] or 0) / tot_decl, 2) if tot_decl else 0.0,
+                "owner": (code_meta.get(str(r["decline_code"])) or {}).get("owner", "Unknown"),
+                "media": (code_meta.get(str(r["decline_code"])) or {}).get("media", ""),
+            }
+            for r in code_rows
+        ]
+
+        # 3. First-tap SVC_NOT_CREATED rate by issuer bank
+        bank_rows = conn.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(TRIM(issuer_bank), ''), 'Unknown') AS issuer_bank,
+                COUNT(*) AS taps,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED' THEN 1 ELSE 0 END) AS declines,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(decline_code, ''))) = 'SVC_NOT_CREATED' THEN 1 ELSE 0 END) AS svc_not_created
+            FROM gate_transactions
+            WHERE ({_CLEAN_MEDIA_SQL}) = 'NCMC'
+              AND first_transit_tap = 1
+            GROUP BY COALESCE(NULLIF(TRIM(issuer_bank), ''), 'Unknown')
+            ORDER BY (1.0 * SUM(CASE WHEN UPPER(TRIM(COALESCE(decline_code, ''))) = 'SVC_NOT_CREATED' THEN 1 ELSE 0 END) / COUNT(*)) DESC, taps DESC;
+            """
+        ).fetchall()
+        first_tap_svc_by_bank = []
+        for r in bank_rows:
+            taps = int(r["taps"] or 0)
+            svc = int(r["svc_not_created"] or 0)
+            decl = int(r["declines"] or 0)
+            first_tap_svc_by_bank.append({
+                "issuer_bank": str(r["issuer_bank"]),
+                "taps": taps,
+                "declines": decl,
+                "svc_not_created": svc,
+                "rate": round(100.0 * svc / taps, 2) if taps else 0.0,
+            })
+
+        # 4. NCMC READ_TIMEOUT rate by gate firmware
+        fw_rows = conn.execute(
+            f"""
+            SELECT
+                COALESCE(NULLIF(TRIM(gate_firmware), ''), 'Unknown') AS gate_firmware,
+                COALESCE(NULLIF(TRIM(gate_vendor), ''), 'Unknown') AS gate_vendor,
+                COUNT(*) AS taps,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(decline_code, ''))) = 'READ_TIMEOUT' THEN 1 ELSE 0 END) AS read_timeouts
+            FROM gate_transactions
+            WHERE ({_CLEAN_MEDIA_SQL}) = 'NCMC'
+            GROUP BY COALESCE(NULLIF(TRIM(gate_firmware), ''), 'Unknown'),
+                     COALESCE(NULLIF(TRIM(gate_vendor), ''), 'Unknown')
+            ORDER BY (1.0 * SUM(CASE WHEN UPPER(TRIM(COALESCE(decline_code, ''))) = 'READ_TIMEOUT' THEN 1 ELSE 0 END) / COUNT(*)) DESC, taps DESC;
+            """
+        ).fetchall()
+        ncmc_read_timeout_by_firmware = []
+        for r in fw_rows:
+            taps = int(r["taps"] or 0)
+            rt = int(r["read_timeouts"] or 0)
+            ncmc_read_timeout_by_firmware.append({
+                "gate_firmware": str(r["gate_firmware"]),
+                "gate_vendor": str(r["gate_vendor"]),
+                "taps": taps,
+                "read_timeouts": rt,
+                "rate": round(100.0 * rt / taps, 2) if taps else 0.0,
+            })
+
+        # 5. INSUFF_OFFLINE_BAL rate: top-up pending x balance (Below Fare vs At/Above Fare)
+        tb_rows = conn.execute(
+            f"""
+            SELECT
+                online_topup_pending AS topup_pending,
+                CASE
+                    WHEN offline_balance_inr < COALESCE(fare_inr, 50.0) THEN 'Balance < Fare'
+                    ELSE 'Balance >= Fare'
+                END AS balance_bucket,
+                COUNT(*) AS taps,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(decline_code, ''))) = 'INSUFF_OFFLINE_BAL' THEN 1 ELSE 0 END) AS insuff_declines
+            FROM gate_transactions
+            WHERE ({_CLEAN_MEDIA_SQL}) = 'NCMC'
+              AND offline_balance_inr IS NOT NULL
+              AND online_topup_pending IN (0, 1)
+            GROUP BY online_topup_pending, balance_bucket;
+            """
+        ).fetchall()
+        tb_map: Dict[Tuple[int, str], Tuple[int, int]] = {
+            (int(r["topup_pending"]), str(r["balance_bucket"])): (
+                int(r["taps"] or 0),
+                int(r["insuff_declines"] or 0),
+            )
+            for r in tb_rows
+        }
+        balance_buckets = ["Balance < Fare", "Balance >= Fare"]
+        topup_levels = [
+            (1, "Top-Up Pending (Yes)"),
+            (0, "No Top-Up Pending (No)"),
+        ]
+        cells: List[Dict[str, Any]] = []
+        series: List[Dict[str, Any]] = []
+        for tp_val, tp_label in topup_levels:
+            series_points: List[Dict[str, Any]] = []
+            for bb in balance_buckets:
+                taps, insuff = tb_map.get((tp_val, bb), (0, 0))
+                rate = round(100.0 * insuff / taps, 2) if taps else 0.0
+                cell = {
+                    "topup_pending": tp_val,
+                    "topup_label": tp_label,
+                    "balance_bucket": bb,
+                    "taps": taps,
+                    "insuff_declines": insuff,
+                    "rate": rate,
+                }
+                cells.append(cell)
+                series_points.append(cell)
+            series.append({
+                "label": tp_label,
+                "topup_pending": tp_val,
+                "points": series_points,
+            })
+
+        # 6. Decline rate by hour (all media vs NCMC)
+        hr_rows = conn.execute(
+            f"""
+            SELECT
+                COALESCE(hour, CAST(SUBSTR(ts, 12, 2) AS INTEGER)) AS hr,
+                COUNT(*) AS all_taps,
+                SUM(CASE WHEN UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED' THEN 1 ELSE 0 END) AS all_declines,
+                SUM(CASE WHEN ({_CLEAN_MEDIA_SQL}) = 'NCMC' THEN 1 ELSE 0 END) AS ncmc_taps,
+                SUM(CASE WHEN ({_CLEAN_MEDIA_SQL}) = 'NCMC' AND UPPER(TRIM(COALESCE(result, ''))) = 'DECLINED' THEN 1 ELSE 0 END) AS ncmc_declines
+            FROM gate_transactions
+            WHERE COALESCE(hour, CAST(SUBSTR(ts, 12, 2) AS INTEGER)) IS NOT NULL
+            GROUP BY hr
+            ORDER BY hr ASC;
+            """
+        ).fetchall()
+        hourly_decline_all_vs_ncmc = []
+        for r in hr_rows:
+            hr = int(r["hr"])
+            a_taps = int(r["all_taps"] or 0)
+            a_decl = int(r["all_declines"] or 0)
+            n_taps = int(r["ncmc_taps"] or 0)
+            n_decl = int(r["ncmc_declines"] or 0)
+            hourly_decline_all_vs_ncmc.append({
+                "hour": hr,
+                "label": f"{hr:02d}:00",
+                "period": "peak" if hr in PEAK_HOURS else "off_peak",
+                "all_taps": a_taps,
+                "all_declines": a_decl,
+                "all_decline_rate": round(100.0 * a_decl / a_taps, 2) if a_taps else 0.0,
+                "ncmc_taps": n_taps,
+                "ncmc_declines": n_decl,
+                "ncmc_decline_rate": round(100.0 * n_decl / n_taps, 2) if n_taps else 0.0,
+            })
+
+        # Date range & dataset scope metadata
+        meta_row = conn.execute(
+            """
+            SELECT
+                MIN(ts) AS min_ts,
+                MAX(ts) AS max_ts,
+                COUNT(DISTINCT station) AS stations_count,
+                COUNT(DISTINCT gate_id) AS gates_count
+            FROM gate_transactions;
+            """
+        ).fetchone()
+        complaints_count = int(conn.execute("SELECT COUNT(*) FROM complaints;").fetchone()[0] or 0)
+
+    cleaning_stats = None
+    raw_meta = get_metadata("transit_cleaning_stats")
+    if raw_meta:
+        try:
+            cleaning_stats = json.loads(raw_meta)
+        except Exception:
+            cleaning_stats = None
+
+    return {
+        "dataset_loaded": True,
+        "transaction_count": tot_taps,
+        "gate_transaction_count": tot_taps,
+        "metrics": {
+            "total_taps": tot_taps,
+            "overall_success_count": tot_succ,
+            "overall_success_rate": round(100.0 * tot_succ / tot_taps, 2) if tot_taps else 0.0,
+            "overall_decline_count": tot_decl,
+            "overall_decline_rate": round(100.0 * tot_decl / tot_taps, 2) if tot_taps else 0.0,
+            "ncmc_taps": ncmc_taps,
+            "ncmc_declines": ncmc_decl,
+            "ncmc_decline_rate": round(100.0 * ncmc_decl / ncmc_taps, 2) if ncmc_taps else 0.0,
+            "ncmc_success_rate": round(100.0 * ncmc_succ / ncmc_taps, 2) if ncmc_taps else 0.0,
+            "ncmc_success_share": round(100.0 * ncmc_succ / tot_succ, 2) if tot_succ else 0.0,
+            "other_media_taps": other_taps,
+            "other_media_declines": other_decl,
+            "other_media_decline_rate": round(100.0 * other_decl / other_taps, 2) if other_taps else 0.0,
+            "stations_count": int(meta_row["stations_count"] or 0) if meta_row else 0,
+            "gates_count": int(meta_row["gates_count"] or 0) if meta_row else 0,
+            "complaints_count": complaints_count,
+            "date_range": {
+                "start": meta_row["min_ts"] if meta_row else None,
+                "end": meta_row["max_ts"] if meta_row else None,
+            },
+            "raw_media_variants_detected": raw_variants,
+            "cleaning_summary": cleaning_stats,
+        },
+        "charts": {
+            "decline_by_media": decline_by_media,
+            "declines_by_code": declines_by_code,
+            "first_tap_svc_by_bank": first_tap_svc_by_bank,
+            "ncmc_read_timeout_by_firmware": ncmc_read_timeout_by_firmware,
+            "insuff_bal_topup_by_balance": {
+                "balance_buckets": balance_buckets,
+                "cells": cells,
+                "series": series,
+            },
+            "hourly_decline_all_vs_ncmc": hourly_decline_all_vs_ncmc,
         },
     }

@@ -1,0 +1,48 @@
+{
+  "smrc_customer_care": {
+    "name": "SMRC Metro NCMC Helpdesk",
+    "role": "SMRC Customer Care",
+    "phone": "1800-11-7672",
+    "sla_hours": 24
+  },
+  "afc_vendors": {
+    "Vendor A": {
+      "name": "Vendor A AFC Field Support",
+      "role": "AFC Vendor Engineering",
+      "phone": "+91-11-4001-2100",
+      "sla_hours": 12
+    },
+    "Vendor B": {
+      "name": "Vendor B AFC Reader Escalation Desk",
+      "role": "AFC Vendor Engineering",
+      "phone": "+91-11-4002-3200",
+      "sla_hours": 8
+    }
+  },
+  "issuer_banks": {
+    "Godavari Bank": {
+      "name": "Godavari Bank NCMC Nodal Desk",
+      "role": "Issuer Bank Operations",
+      "phone": "1800-22-4010",
+      "sla_hours": 48
+    },
+    "Kaveri Bank": {
+      "name": "Kaveri Bank NCMC Nodal Desk",
+      "role": "Issuer Bank Operations",
+      "phone": "1800-22-4020",
+      "sla_hours": 24
+    },
+    "Narmada Bank": {
+      "name": "Narmada Bank NCMC Nodal Desk",
+      "role": "Issuer Bank Operations",
+      "phone": "1800-22-4030",
+      "sla_hours": 24
+    },
+    "Tapti Bank": {
+      "name": "Tapti Bank NCMC Nodal Desk",
+      "role": "Issuer Bank Operations",
+      "phone": "1800-22-4040",
+      "sla_hours": 24
+    }
+  }
+}

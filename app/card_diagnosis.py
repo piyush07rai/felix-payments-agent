@@ -9,11 +9,66 @@ from app.database import get_connection, get_db_path, get_gate_transaction_count
 
 CONTACTS_PATH = Path(__file__).resolve().parent.parent / "data" / "contacts.json"
 
+DEFAULT_CONTACTS: Dict[str, Any] = {
+    "smrc_customer_care": {
+        "name": "SMRC Metro NCMC Helpdesk",
+        "role": "SMRC Customer Care",
+        "phone": "1800-11-7672",
+        "sla_hours": 24,
+    },
+    "afc_vendors": {
+        "Vendor A": {
+            "name": "Vendor A AFC Field Support",
+            "role": "AFC Vendor Engineering",
+            "phone": "+91-11-4001-2100",
+            "sla_hours": 12,
+        },
+        "Vendor B": {
+            "name": "Vendor B AFC Reader Escalation Desk",
+            "role": "AFC Vendor Engineering",
+            "phone": "+91-11-4002-3200",
+            "sla_hours": 8,
+        },
+    },
+    "issuer_banks": {
+        "Godavari Bank": {
+            "name": "Godavari Bank NCMC Nodal Desk",
+            "role": "Issuer Bank Operations",
+            "phone": "1800-22-4010",
+            "sla_hours": 48,
+        },
+        "Kaveri Bank": {
+            "name": "Kaveri Bank NCMC Nodal Desk",
+            "role": "Issuer Bank Operations",
+            "phone": "1800-22-4020",
+            "sla_hours": 24,
+        },
+        "Narmada Bank": {
+            "name": "Narmada Bank NCMC Nodal Desk",
+            "role": "Issuer Bank Operations",
+            "phone": "1800-22-4030",
+            "sla_hours": 24,
+        },
+        "Tapti Bank": {
+            "name": "Tapti Bank NCMC Nodal Desk",
+            "role": "Issuer Bank Operations",
+            "phone": "1800-22-4040",
+            "sla_hours": 24,
+        },
+    },
+}
+
 
 def load_contacts() -> Dict[str, Any]:
-    """Load escalation contacts and SLAs from data/contacts.json."""
-    with open(CONTACTS_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+    """Load escalation contacts and SLAs from data/contacts.json with safe defaults."""
+    if not CONTACTS_PATH.exists():
+        return DEFAULT_CONTACTS
+    try:
+        with open(CONTACTS_PATH, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            return loaded if isinstance(loaded, dict) else DEFAULT_CONTACTS
+    except Exception:
+        return DEFAULT_CONTACTS
 
 
 def get_escalation_contact(
@@ -67,7 +122,11 @@ def _compute_verdict(latest_decline_code: Optional[str], online_topup_pending: O
         return "card blocked by bank"
     if code in ("SMRC_LOW_BAL",):
         return "low balance"
-    return "low balance"
+    if code == "QR_EXPIRED":
+        return "qr ticket expired"
+    if code == "TOKEN_INVALID":
+        return "invalid transit token"
+    return f"declined ({code})"
 
 
 def diagnose_card(card_suffix: str) -> Dict[str, Any]:
@@ -192,6 +251,8 @@ def diagnose_card(card_suffix: str) -> Dict[str, Any]:
         "latest_gate": ref_tap.get("gate"),
         "latest_firmware": ref_tap.get("firmware"),
         "latest_vendor": ref_tap.get("gate_vendor"),
+        "latest_balance_inr": ref_tap.get("offline_balance_inr"),
+        "latest_fare_inr": ref_tap.get("fare_inr"),
         "latest_decline_code": latest_code,
         "latest_decline": decline_row,
         "flags": flags,
@@ -200,74 +261,110 @@ def diagnose_card(card_suffix: str) -> Dict[str, Any]:
     }
 
 
+def _build_dynamic_scripts(diagnosis: Dict[str, Any]) -> Dict[str, str]:
+    """Compose bilingual commuter scripts dynamically from decline_codes DB metadata and tap telemetry."""
+    verdict = diagnosis.get("verdict", "no recent decline")
+    code = diagnosis.get("latest_decline_code")
+    decline_row = diagnosis.get("latest_decline") or {}
+    station = diagnosis.get("latest_station")
+    gate = diagnosis.get("latest_gate")
+    firmware = diagnosis.get("latest_firmware")
+    bank = diagnosis.get("issuer_bank")
+    bal = diagnosis.get("latest_balance_inr")
+    fare = diagnosis.get("latest_fare_inr")
+    flags = diagnosis.get("flags") or {}
+    pending = flags.get("online_topup_pending") == 1
+    tap_count = len(diagnosis.get("taps") or [])
+
+    if not code:
+        where_note = f" (last checked at {station} {gate})" if station and gate else ""
+        return {
+            "en": f"No recent decline was recorded on your {bank or 'NCMC'} card across its last {tap_count or 1} tap(s){where_note}. Your card looks healthy.",
+            "hi": f"आपके {bank or 'NCMC'} कार्ड पर पिछले {tap_count or 1} टैप में कोई असफल लेनदेन दर्ज नहीं हुआ है। आपका कार्ड सामान्य रूप से काम कर रहा है।",
+        }
+
+    loc_en = f" at {station} gate {gate}" if station and gate else (f" at {station}" if station else "")
+    loc_hi = f" ({station} गेट {gate} पर)" if station and gate else ""
+
+    reason_en = (decline_row.get("plain_reason_en") or "").strip()
+    reason_hi = (decline_row.get("plain_reason_hi") or "").strip()
+    fix_en = (decline_row.get("commuter_fix") or "").strip()
+
+    if verdict == "top-up pending, money is safe":
+        bal_note = f" (chip balance ₹{bal:.0f} vs fare ₹{fare:.0f})" if bal is not None and fare is not None else ""
+        en = (
+            f"Your {bank or 'NCMC'} card had an online top-up pending{loc_en}{bal_note}. "
+            "Your money is safe — it just hasn't loaded onto the card chip yet. "
+            "Please tap once at a balance-update terminal or top-up machine to sync it."
+        )
+        hi = (
+            f"आपके {bank or 'NCMC'} कार्ड पर ऑनलाइन टॉप-अप लंबित था{loc_hi}। "
+            "आपका पैसा पूरी तरह सुरक्षित है, लेकिन अभी कार्ड चिप पर लोड नहीं हुआ है। "
+            "कृपया बैलेंस अपडेट टर्मिनल या टॉप-अप पॉइंट पर एक बार कार्ड टैप करें।"
+        )
+        return {"en": en, "hi": hi}
+
+    if verdict == "card needs transit service":
+        en = (
+            f"Your {bank or 'NCMC'} card failed{loc_en} because its offline transit wallet has not been created yet ({code}). "
+            f"{fix_en or 'We can enable it once at the ticket counter or top-up machine, and then it will work at all gates.'}"
+        )
+        hi = (
+            f"आपके {bank or 'NCMC'} कार्ड का ऑफ़लाइन ट्रांजिट वॉलेट अभी तक सक्रिय नहीं हुआ है{loc_hi}। "
+            "इसे टिकट काउंटर या टॉप-अप मशीन पर केवल एक बार सक्रिय करा लें, इसके बाद यह सभी गेट पर काम करेगा।"
+        )
+        return {"en": en, "hi": hi}
+
+    if verdict == "gate reader fault, not your card":
+        fw_note = f" (firmware {firmware})" if firmware else ""
+        en = (
+            f"Your {bank or 'NCMC'} card is fine — gate {gate or 'reader'}{fw_note} at {station or 'the station'} timed out while reading it. "
+            "Please try an adjacent gate (prefer A-4.0 gates G1/G2 where available), or we can issue a one-journey pass."
+        )
+        hi = (
+            f"आपके {bank or 'NCMC'} कार्ड में कोई खराबी नहीं है — {station or 'स्टेशन'} पर गेट रीडर की तकनीकी देरी के कारण यह समस्या आई। "
+            "कृपया पास के दूसरे गेट (जहां उपलब्ध हो, A-4.0 गेट G1/G2) का उपयोग करें, या काउंटर से एक यात्रा पास ले लें।"
+        )
+        return {"en": en, "hi": hi}
+
+    if verdict == "card blocked by bank":
+        en = (
+            f"This {bank or 'NCMC'} card was declined{loc_en} because it is blocked by {bank or 'the issuing bank'}. "
+            "Please contact your bank to unblock or replace it; for this trip we can issue a QR or token ticket."
+        )
+        hi = (
+            f"यह कार्ड आपके बैंक ({bank or 'जारीकर्ता बैंक'}) द्वारा ब्लॉक कर दिया गया है{loc_hi}। "
+            "कृपया कार्ड अनब्लॉक कराने के लिए अपने बैंक को कॉल करें; इस यात्रा के लिए आप काउंटर से टिकट ले सकते हैं।"
+        )
+        return {"en": en, "hi": hi}
+
+    # Low balance (or any other decline_code from DB)
+    bal_detail = ""
+    if bal is not None and fare is not None:
+        bal_detail = f" (chip balance ₹{bal:.0f}, fare ₹{fare:.0f})"
+    en = (
+        f"{reason_en or 'Offline card balance is below the fare'}{loc_en}{bal_detail}. "
+        f"{fix_en or 'Please recharge at the counter or top-up machine before tapping at the gate.'}"
+    ).strip()
+    hi = (
+        f"{reason_hi or 'आपके कार्ड चिप पर उपलब्ध ऑफ़लाइन बैलेंस किराए से कम है'}{loc_hi}। "
+        "कृपया गेट पर टैप करने से पहले काउंटर या टॉप-अप मशीन से रिचार्ज करा लें।"
+    )
+    if pending:
+        en += " An online top-up is pending and will sync at a top-up point."
+    return {"en": en, "hi": hi}
+
+
 def build_station_guidance(diagnosis: Dict[str, Any]) -> Dict[str, Any]:
     """Attach bilingual commuter scripts, escalation SLA, and allowed station actions."""
     if not diagnosis.get("found") or diagnosis.get("multiple_matches"):
         return diagnosis
 
-    verdict = diagnosis.get("verdict", "no recent decline")
     code = diagnosis.get("latest_decline_code")
     decline_row = diagnosis.get("latest_decline") or {}
     owner = decline_row.get("owner") or "SMRC"
     flags = diagnosis.get("flags") or {}
     pending = flags.get("online_topup_pending") == 1
-
-    scripts_by_verdict = {
-        "card needs transit service": {
-            "en": (
-                "Your NCMC card's offline transit wallet has not been created yet. "
-                "We can enable it once at the ticket counter or top-up machine, and then it will work at all gates."
-            ),
-            "hi": (
-                "आपके NCMC कार्ड का ऑफ़लाइन ट्रांजिट वॉलेट अभी तक सक्रिय नहीं हुआ है। "
-                "इसे टिकट काउंटर या टॉप-अप मशीन पर केवल एक बार सक्रिय करा लें, इसके बाद यह सभी गेट पर काम करेगा।"
-            ),
-        },
-        "top-up pending, money is safe": {
-            "en": (
-                "Your online top-up is safe, but it has not loaded onto the card chip yet. "
-                "Please tap once at a top-up point / balance update terminal to write the money onto your card."
-            ),
-            "hi": (
-                "आपका ऑनलाइन टॉप-अप पैसा पूरी तरह सुरक्षित है, लेकिन अभी कार्ड चिप पर लोड नहीं हुआ है। "
-                "कृपया बैलेंस अपडेट टर्मिनल या टॉप-अप पॉइंट पर एक बार कार्ड टैप करें ताकि बैलेंस लोड हो जाए।"
-            ),
-        },
-        "gate reader fault, not your card": {
-            "en": (
-                "Your card is fine — this gate reader timed out while reading it. "
-                "Please try an adjacent gate (prefer A-4.0 gates G1/G2 where available), or we can issue a one-journey pass."
-            ),
-            "hi": (
-                "आपके कार्ड में कोई खराबी नहीं है — यह गेट रीडर की तकनीकी देरी के कारण हुआ। "
-                "कृपया पास के दूसरे गेट (जहां उपलब्ध हो, A-4.0 गेट G1/G2) का उपयोग करें, या हम आपको एक यात्रा पास दे सकते हैं।"
-            ),
-        },
-        "low balance": {
-            "en": (
-                "The offline balance stored on your card chip is below the fare. "
-                "Please recharge at the counter or top-up machine before tapping at the gate."
-            ),
-            "hi": (
-                "आपके कार्ड चिप पर उपलब्ध ऑफ़लाइन बैलेंस किराए से कम है। "
-                "कृपया गेट पर टैप करने से पहले काउंटर या टॉप-अप मशीन से रिचार्ज करा लें।"
-            ),
-        },
-        "card blocked by bank": {
-            "en": (
-                "This card has been blocked by your issuing bank. "
-                "Please call your bank to unblock or replace it; for this trip we can issue a ticket or pass."
-            ),
-            "hi": (
-                "यह कार्ड आपके बैंक द्वारा ब्लॉक कर दिया गया है। "
-                "कृपया कार्ड अनब्लॉक कराने के लिए अपने बैंक को कॉल करें; इस यात्रा के लिए आप काउंटर से टिकट ले सकते हैं।"
-            ),
-        },
-        "no recent decline": {
-            "en": "No recent decline was recorded on this card across its last 5 taps. Your card looks healthy.",
-            "hi": "पिछले 5 टैप में इस कार्ड पर कोई असफल लेनदेन दर्ज नहीं हुआ है। आपका कार्ड सामान्य रूप से काम कर रहा है।",
-        },
-    }
 
     allowed_actions: List[Dict[str, str]] = []
     if code == "SVC_NOT_CREATED":
@@ -290,7 +387,7 @@ def build_station_guidance(diagnosis: Dict[str, Any]) -> Dict[str, Any]:
     return {
         **diagnosis,
         "owner": owner,
-        "commuter_script": scripts_by_verdict.get(verdict, scripts_by_verdict["no recent decline"]),
+        "commuter_script": _build_dynamic_scripts(diagnosis),
         "escalation_contact": contact,
         "allowed_actions": allowed_actions,
     }

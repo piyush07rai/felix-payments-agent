@@ -98,7 +98,7 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
             for r in conn.execute("SELECT code, owner FROM decline_codes;").fetchall()
         }
 
-        # Failure Mode 1: Top-up pending
+        # Dynamically discover top NCMC failure cohorts in the selected period
         m_topup = conn.execute(
             f"""
             SELECT
@@ -110,7 +110,6 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
             params,
         ).fetchone()
 
-        # Failure Mode 2: Service not created on first tap
         m_svc = conn.execute(
             f"""
             SELECT
@@ -122,21 +121,38 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
             params,
         ).fetchone()
 
-        # Failure Mode 3: B-2.1 reader timeouts
-        m_b21 = conn.execute(
+        # Dynamically find the firmware with highest READ_TIMEOUT declines in this slice
+        m_fw_timeout = conn.execute(
             f"""
             SELECT
+                gate_firmware,
                 COUNT(*) AS cohort_taps,
                 SUM(CASE WHEN decline_code = 'READ_TIMEOUT' THEN 1 ELSE 0 END) AS declines
             FROM gate_transactions
-            {_and("media_type = 'NCMC' AND gate_firmware = 'B-2.1'")};
+            {_and("media_type = 'NCMC' AND gate_firmware IS NOT NULL")}
+            GROUP BY gate_firmware
+            ORDER BY declines DESC, cohort_taps DESC
+            LIMIT 1;
             """,
             params,
         ).fetchone()
 
-        def _mode_entry(label: str, row: Any, owner: str) -> Dict[str, Any]:
-            c_taps = int(row["cohort_taps"] or 0) if row else 0
-            c_decl = int(row["declines"] or 0) if row else 0
+        # Also check other decline codes (e.g. CARD_BLOCKED) so non-standard datasets surface real top drivers
+        m_other_codes = conn.execute(
+            f"""
+            SELECT
+                decline_code,
+                COUNT(*) AS declines
+            FROM gate_transactions
+            {_and("media_type = 'NCMC' AND decline_code IS NOT NULL AND decline_code NOT IN ('INSUFF_OFFLINE_BAL', 'SVC_NOT_CREATED', 'READ_TIMEOUT')")}
+            GROUP BY decline_code
+            ORDER BY declines DESC
+            LIMIT 2;
+            """,
+            params,
+        ).fetchall()
+
+        def _mode_entry(label: str, c_taps: int, c_decl: int, owner: str) -> Dict[str, Any]:
             return {
                 "mode": label,
                 "cohort_taps": c_taps,
@@ -146,23 +162,68 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
                 "owner": owner,
             }
 
-        failure_modes = [
-            _mode_entry(
-                "Top-up pending (online top-up not written to chip)",
-                m_topup,
-                owners_map.get("INSUFF_OFFLINE_BAL", "Issuer bank / acquirer"),
-            ),
-            _mode_entry(
-                "Service not created on first tap (SVC_NOT_CREATED)",
-                m_svc,
-                owners_map.get("SVC_NOT_CREATED", "Issuer bank"),
-            ),
-            _mode_entry(
-                "B-2.1 firmware reader timeouts (READ_TIMEOUT)",
-                m_b21,
-                owners_map.get("READ_TIMEOUT", "AFC vendor"),
-            ),
-        ]
+        candidate_modes: List[Dict[str, Any]] = []
+        if m_topup and int(m_topup["declines"] or 0) > 0:
+            candidate_modes.append(
+                _mode_entry(
+                    "Top-up pending (online top-up not written to chip)",
+                    int(m_topup["cohort_taps"] or 0),
+                    int(m_topup["declines"] or 0),
+                    owners_map.get("INSUFF_OFFLINE_BAL", "Issuer bank / acquirer"),
+                )
+            )
+        if m_svc and int(m_svc["declines"] or 0) > 0:
+            candidate_modes.append(
+                _mode_entry(
+                    "Service not created on first tap (SVC_NOT_CREATED)",
+                    int(m_svc["cohort_taps"] or 0),
+                    int(m_svc["declines"] or 0),
+                    owners_map.get("SVC_NOT_CREATED", "Issuer bank"),
+                )
+            )
+        if m_fw_timeout and int(m_fw_timeout["declines"] or 0) > 0:
+            top_fw = str(m_fw_timeout["gate_firmware"])
+            candidate_modes.append(
+                _mode_entry(
+                    f"{top_fw} firmware reader timeouts (READ_TIMEOUT)",
+                    int(m_fw_timeout["cohort_taps"] or 0),
+                    int(m_fw_timeout["declines"] or 0),
+                    owners_map.get("READ_TIMEOUT", "AFC vendor"),
+                )
+            )
+        for oc in m_other_codes:
+            c_code = str(oc["decline_code"])
+            c_decl = int(oc["declines"] or 0)
+            if c_decl > 0:
+                candidate_modes.append(
+                    _mode_entry(
+                        f"{c_code} declines",
+                        c_decl,
+                        c_decl,
+                        owners_map.get(c_code, "SMRC"),
+                    )
+                )
+
+        candidate_modes.sort(key=lambda m: -m["decline_count"])
+        failure_modes = candidate_modes[:3]
+
+        # Compute available week windows across full dataset for UI selector
+        full_dr = conn.execute("SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM gate_transactions;").fetchone()
+        available_weeks: List[Dict[str, str]] = []
+        if full_dr and full_dr["min_ts"] and full_dr["max_ts"]:
+            try:
+                d_start = datetime.fromisoformat(str(full_dr["min_ts"])).date()
+                d_end = datetime.fromisoformat(str(full_dr["max_ts"])).date()
+                cur = d_start
+                while cur <= d_end:
+                    nxt = min(cur + timedelta(days=6), d_end)
+                    available_weeks.append({
+                        "week_start": cur.isoformat(),
+                        "label": _format_week_label(cur.isoformat(), nxt.isoformat()),
+                    })
+                    cur = cur + timedelta(days=7)
+            except Exception:
+                pass
 
         comp_rows = conn.execute(
             """
@@ -194,6 +255,7 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
     return {
         "ready": True,
         "week_covered": _format_week_label(min_ts, max_ts),
+        "available_weeks": available_weeks,
         "date_range": {"start": min_ts, "end": max_ts},
         "caveat": "Synthetic sample data",
         "north_star": {
@@ -227,6 +289,12 @@ def build_scorecard(week_start: Optional[str] = None) -> Dict[str, Any]:
 def render_scorecard_html(scorecard: Dict[str, Any], commentary: Optional[str] = None) -> str:
     """Render a standalone, inline-CSS, A4-printable HTML scorecard page (zero external assets)."""
     e = html.escape
+    if not scorecard.get("ready"):
+        return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>SMRC NCMC Scorecard</title>
+<style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;padding:24px;color:#0f172a;background:#f8fafc;}}.box{{max-width:640px;margin:40px auto;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:24px;}}</style>
+</head><body><div class="box"><h2>SMRC Metro — NCMC Executive Scorecard</h2><p style="margin-top:8px;color:#475569;">{e(str(scorecard.get('week_covered', 'No transit data')))} — upload or seed an SMRC transit workbook to populate live scorecard metrics.</p></div></body></html>"""
+
     ns = scorecard.get("north_star", {})
     gate = scorecard.get("campaign_gate", {})
     modes = scorecard.get("failure_modes", [])
@@ -235,10 +303,14 @@ def render_scorecard_html(scorecard: Dict[str, Any], commentary: Optional[str] =
     total_props = (scorecard.get("open_approval_proposals") or {}).get("total", 0)
     total_comps = (scorecard.get("complaints_by_theme") or {}).get("total", 0)
 
+    threshold_pct = gate.get("threshold_pct", 95.0)
+    target_near = ns.get("target_near_term_pct", 15.0)
+    target_12m = ns.get("target_12m_pct", 30.0)
+
     is_go = gate.get("status") == "GO"
     gate_bg = "#dcfce7" if is_go else "#fee2e2"
     gate_fg = "#166534" if is_go else "#991b1b"
-    gate_note = "Meets >= 95% threshold" if is_go else f"HOLD — {gate.get('gap_points', 0)} pts below 95% gate"
+    gate_note = f"Meets >= {threshold_pct}% threshold" if is_go else f"HOLD — {gate.get('gap_points', 0)} pts below {threshold_pct}% gate"
 
     media_rows_html = "".join(
         f"<tr><td><strong>{e(str(m['media_type']))}</strong></td><td>{m['taps']:,}</td>"
@@ -328,7 +400,7 @@ def render_scorecard_html(scorecard: Dict[str, Any], commentary: Optional[str] =
     <div class="kpi">
       <div class="k">North Star (NCMC Share of Successful Taps)</div>
       <div class="v">{ns.get('share_pct', 0)}%</div>
-      <div class="s">{ns.get('ncmc_successful_taps', 0):,} / {ns.get('total_successful_taps', 0):,} taps &bull; Target: 15% &rarr; 30% (12m)</div>
+      <div class="s">{ns.get('ncmc_successful_taps', 0):,} / {ns.get('total_successful_taps', 0):,} taps &bull; Target: {target_near:g}% &rarr; {target_12m:g}% (12m)</div>
     </div>
     <div class="kpi">
       <div class="k">NCMC vs Other Media Success</div>
@@ -336,7 +408,7 @@ def render_scorecard_html(scorecard: Dict[str, Any], commentary: Optional[str] =
       <div class="s">Other media avg: {gate.get('other_media_success_rate_pct', 0)}%</div>
     </div>
     <div class="kpi">
-      <div class="k">Campaign Gate (&ge; 95% Required)</div>
+      <div class="k">Campaign Gate (&ge; {threshold_pct:g}% Required)</div>
       <div class="v"><span class="badge">{e(str(gate.get('status', 'HOLD')))}</span></div>
       <div class="s">{e(gate_note)}</div>
     </div>

@@ -1,8 +1,9 @@
 """SMRC workbook ingestion, data cleaning, and decline-code seeding for Felix Transit."""
 
+import json
 import logging
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -18,6 +19,22 @@ _NCMC_SYNONYMS = {
     "ncmc card",
     "ncmc",
     "rupay ncmc",
+    "rupay-ncmc",
+    "rupay_ncmc",
+    "rupay ncmc card",
+    "ncmc (rupay)",
+    "mcmc",
+}
+
+_MEDIA_SYNONYMS = {
+    **{syn: "NCMC" for syn in _NCMC_SYNONYMS},
+    "qr": "QR (App)",
+    "qr app": "QR (App)",
+    "qr (app)": "QR (App)",
+    "qr code": "QR (App)",
+    "smrc": "SMRC Card",
+    "smrc card": "SMRC Card",
+    "token": "Token",
 }
 
 _VENDOR_PREFIX_MAP = {
@@ -135,15 +152,17 @@ def _parse_txn_datetime(value: Any) -> Tuple[str, int, bool]:
 
 
 def _normalize_media_type(value: Any) -> Tuple[Optional[str], bool]:
-    """Normalize NCMC media_type variants to 'NCMC', returning (normalized, was_fixed)."""
+    """Normalize fare-media variants (e.g. RuPay NCMC, NCMC Card, ncmc -> NCMC)."""
     raw = _clean_str(value)
     if raw is None:
         return None, False
-    if raw == "NCMC":
-        return "NCMC", False
-    if raw.lower() in _NCMC_SYNONYMS:
-        return "NCMC", True
-    return raw, False
+    collapsed = " ".join(raw.split())
+    if collapsed in ALLOWED_MEDIA_TYPES:
+        return collapsed, collapsed != raw
+    canonical = _MEDIA_SYNONYMS.get(collapsed.lower())
+    if canonical:
+        return canonical, True
+    return collapsed, collapsed != raw
 
 
 def _infer_gate_vendor(vendor: Any, firmware: Any) -> Tuple[Optional[str], bool]:
@@ -249,7 +268,11 @@ def _cell(row: Tuple[Any, ...], col_idx: Dict[str, int], name: str) -> Any:
     return row[idx]
 
 
-def load_smrc_workbook(path: Union[str, Path], replace: bool = True) -> Dict[str, Any]:
+def load_smrc_workbook(
+    path: Union[str, Path],
+    replace: bool = True,
+    display_filename: Optional[str] = None,
+) -> Dict[str, Any]:
     """Load and clean Gate_Transactions and Commuter_Complaints from an SMRC .xlsx workbook."""
     workbook_path = Path(path)
     if not workbook_path.exists():
@@ -318,6 +341,11 @@ def load_smrc_workbook(path: Union[str, Path], replace: bool = True) -> Dict[str
         if card_ref is not None:
             stats["card_ref_preserved"] += 1
 
+        raw_result = _clean_str(_cell(row, gt_idx, "result"))
+        clean_result = raw_result.upper() if raw_result else None
+        raw_code = _clean_str(_cell(row, gt_idx, "decline_code"))
+        clean_code = raw_code.upper() if raw_code else None
+
         cleaned_gate_rows.append((
             txn_id,
             ts_iso,
@@ -335,8 +363,8 @@ def load_smrc_workbook(path: Union[str, Path], replace: bool = True) -> Dict[str
             _clean_float(_cell(row, gt_idx, "fare_inr")),
             topup_pending,
             _clean_float(_cell(row, gt_idx, "tap_duration_ms")),
-            _clean_str(_cell(row, gt_idx, "result")),
-            _clean_str(_cell(row, gt_idx, "decline_code")),
+            clean_result,
+            clean_code,
         ))
 
     cleaned_complaints: List[Tuple[Any, ...]] = []
@@ -385,9 +413,23 @@ def load_smrc_workbook(path: Union[str, Path], replace: bool = True) -> Dict[str
             cleaned_complaints,
         )
         stats["decline_codes_seeded"] = seed_decline_codes(conn)
+        stats["gate_rows_loaded"] = len(cleaned_gate_rows)
+        stats["complaints_loaded"] = len(cleaned_complaints)
 
-    stats["gate_rows_loaded"] = len(cleaned_gate_rows)
-    stats["complaints_loaded"] = len(cleaned_complaints)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        meta_payload = {
+            "filename": display_filename or workbook_path.name,
+            "loaded_at": now_iso,
+            **stats,
+        }
+        conn.execute(
+            """
+            INSERT INTO dataset_metadata (key, value, updated_at)
+            VALUES ('transit_cleaning_stats', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+            """,
+            (json.dumps(meta_payload), now_iso),
+        )
 
     logger.info(
         "SMRC workbook ingest complete (%s): rows_read=%d, duplicates_dropped=%d, "
