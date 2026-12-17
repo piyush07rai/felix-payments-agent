@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Felix — Transit Decline Analyst (SMRC NCMC)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=transit8">
+  <link rel="stylesheet" href="/static/styles.css?v=transit9">
   <!-- Chart.js for data visualization -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -314,24 +314,11 @@
 
           <div class="chart-card">
             <div class="chart-header">
-              <h3 class="chart-title">Complaint Types &amp; Top Matched Keywords</h3>
-              <span class="chart-badge">Keyword Breakdown</span>
+              <h3 class="chart-title">8. Top Matched Complaint Keywords</h3>
+              <span class="chart-badge">Highest at Top</span>
             </div>
-            <div style="overflow-x: auto; max-height: 260px; overflow-y: auto;">
-              <table style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
-                <thead>
-                  <tr style="background: #f8fafc; border-bottom: 2px solid var(--border-color); text-align: left;">
-                    <th style="padding: 8px;">Complaint Type</th>
-                    <th style="padding: 8px;">Owner</th>
-                    <th style="padding: 8px;">Count</th>
-                    <th style="padding: 8px;">Share</th>
-                    <th style="padding: 8px;">Top Keywords (Hits)</th>
-                  </tr>
-                </thead>
-                <tbody id="overview-complaints-keyword-tbody">
-                  <tr><td colspan="5" style="padding: 14px; text-align: center; color: var(--text-muted);">Loading complaint keyword breakdown...</td></tr>
-                </tbody>
-              </table>
+            <div class="chart-container">
+              <canvas id="chart-top-complaint-keywords"></canvas>
             </div>
           </div>
         </div>
@@ -1824,6 +1811,6 @@ Loading logs...
     </div>
   </div>
 
-  <script src="/static/app.js?v=transit8"></script>
+  <script src="/static/app.js?v=transit9"></script>
 </body>
 </html>

@@ -108,20 +108,25 @@ class TestTransitOverviewAnalytics(unittest.TestCase):
         self.assertEqual(sum(h["all_taps"] for h in hourly), 5000)
         self.assertEqual(sum(h["ncmc_taps"] for h in hourly), 754)
 
-        # 7. Complaint types by keyword count
+        # 7. Complaint types by keyword count + 8. Top matched complaint keywords (sorted DESC)
         comp_kw = charts["complaints_by_keyword"]
         self.assertEqual(sum(c["count"] for c in comp_kw), 90)
+        self.assertEqual(comp_kw[0]["count"], max(c["count"] for c in comp_kw))
         by_theme = {c["theme"]: c for c in comp_kw}
         self.assertEqual(by_theme["top_up_not_reflected"]["count"], 20)
         self.assertEqual(by_theme["qr_or_token"]["count"], 18)
         self.assertGreater(len(by_theme["top_up_not_reflected"]["top_keywords"]), 0)
+
+        top_kws = charts["top_complaint_keywords"]
+        self.assertGreater(len(top_kws), 0)
+        self.assertEqual(top_kws[0]["count"], max(k["count"] for k in top_kws))
 
     def test_overview_endpoint_returns_transit_payload(self):
         resp = self.client.get("/api/analytics/overview")
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body["dataset_loaded"])
-        self.assertEqual(len(body["charts"].keys()), 7)
+        self.assertEqual(len(body["charts"].keys()), 8)
 
     def test_defensive_sql_cleaning_groups_dirty_ncmc_variants(self):
         # Insert an uncleaned row directly into SQLite to verify SQL-level defensive cleanup
@@ -161,7 +166,7 @@ class TestTransitOverviewAnalytics(unittest.TestCase):
             "chart-insuff-topup-balance",
             "chart-hourly-all-vs-ncmc",
             "chart-complaints-by-keyword",
-            "overview-complaints-keyword-tbody",
+            "chart-top-complaint-keywords",
         ]
         for cid in expected_canvases:
             self.assertIn(cid, html_text)
