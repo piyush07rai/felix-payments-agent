@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Query, HTTPException, status
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings, save_settings_to_env
@@ -27,6 +27,19 @@ from app.database import (
     EXPECTED_COLUMNS,
 )
 from app.transit.ingest import load_smrc_workbook
+from app.monitor import (
+    build_anomaly_evidence_pack,
+    detect_anomalies,
+    firmware_health,
+    gate_health,
+    hourly_trend,
+)
+from app.security.approval import approval_store
+from app.card_diagnosis import build_station_guidance, diagnose_card
+from app.commuter_assistant import classify_station_problem, handle_assistant_message
+from app.complaint_router import classify_complaints, list_complaints
+from app.issuer_scorecard import get_issuer_declines_feed, get_issuer_scorecard
+from app.transit.scorecard import build_scorecard, render_scorecard_html
 from app.tools import (
     AVAILABLE_TOOLS,
     get_tool_execution_logs,
@@ -1082,5 +1095,282 @@ async def clear_integration_session(session_id: str):
         "success": True,
         "message": f"Session '{session_id}' successfully cleared."
     }
+
+
+# ==========================================
+# Block 9: Felix Transit Ops Monitoring APIs (Phase 3)
+# ==========================================
+
+@app.get("/api/ops/gates")
+async def get_ops_gates(media: str = Query("NCMC", description="Transit media type filter")):
+    """Return per-gate health metrics and NCMC vs other-media summary KPIs."""
+    return gate_health(media=media)
+
+
+@app.get("/api/ops/firmware")
+async def get_ops_firmware(media: str = Query("NCMC", description="Transit media type filter")):
+    """Return per-firmware health metrics plus median and p10 tap durations."""
+    return firmware_health(media=media)
+
+
+@app.get("/api/ops/trend")
+async def get_ops_trend(media: str = Query("NCMC", description="Transit media type filter")):
+    """Return hourly decline trend split into peak (07-10, 17-20) vs off-peak."""
+    return hourly_trend(media=media)
+
+
+@app.get("/api/ops/anomalies")
+async def get_ops_anomalies():
+    """Return deterministic NCMC cohort decline anomalies."""
+    alerts = detect_anomalies()
+    return {
+        "count": len(alerts),
+        "anomalies": alerts,
+    }
+
+
+@app.post("/api/ops/anomalies/{anomaly_id}/ticket")
+async def draft_vendor_ticket(anomaly_id: str):
+    """Build a SQL evidence pack for an anomaly, draft a defect description, and store a governed proposal."""
+    alerts = detect_anomalies()
+    anomaly = next((a for a in alerts if a["id"] == anomaly_id), None)
+    if anomaly is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Anomaly '{anomaly_id}' not found."
+        )
+
+    evidence_pack = build_anomaly_evidence_pack(anomaly)
+    defect_description, generated_by = analyst_agent.generate_defect_description(evidence_pack)
+
+    proposal = approval_store.create_proposal(
+        title=f"Vendor Defect Ticket: {anomaly['decline_code']} ({anomaly['cohort']})",
+        action_type="vendor_defect_ticket",
+        problem=(
+            f"{anomaly['cohort']} shows {anomaly['cohort_rate']}% {anomaly['decline_code']} "
+            f"vs {anomaly['fleet_rate']}% fleet ({anomaly['ratio']}x across {anomaly['taps']} NCMC taps)"
+        ),
+        evidence=json.dumps(evidence_pack),
+        likely_cause=defect_description,
+        expected_impact=f"Address {anomaly['declines']} {anomaly['decline_code']} declines",
+        recommended_action=defect_description,
+        suggested_owner=anomaly["owner"],
+        priority="P0 - Critical" if anomaly["severity"] == "high" else "P1 - High",
+    )
+
+    return {
+        "success": True,
+        "anomaly_id": anomaly_id,
+        "generated_by": generated_by,
+        "defect_description": defect_description,
+        "evidence_pack": evidence_pack,
+        "proposal": proposal,
+    }
+
+
+# ==========================================
+# Block 10: Station Staff & Commuter Assistant APIs (Phase 4)
+# ==========================================
+
+class StationActionRequest(BaseModel):
+    card_suffix: str = Field(..., description="Last 4 characters or masked card_ref")
+    action_type: str = Field(..., description="create_transit_service | push_pending_topup | issue_one_journey_pass")
+    station: str = Field("Sagar Central", description="Station where staff queued the action")
+    gate_id: Optional[str] = Field(None, description="Gate ID if known")
+    staff_id: str = Field("staff_counter_01", description="Station staff identifier")
+
+
+class StationClassifyRequest(BaseModel):
+    text: str = Field(..., description="Free-text problem description from station staff")
+
+
+class AssistantMessageRequest(BaseModel):
+    session_id: str = Field("default", description="Commuter chat session identifier")
+    text: str = Field(..., description="Commuter message text")
+
+
+@app.get("/api/station/card/{suffix}")
+async def get_station_card_diagnosis(suffix: str):
+    """Diagnose an NCMC card by last 4 characters and return scripts, SLA contact, and allowed actions."""
+    diag = diagnose_card(suffix)
+    return build_station_guidance(diag)
+
+
+@app.post("/api/station/action")
+async def queue_station_action(req: StationActionRequest):
+    """Create a PENDING_HUMAN_APPROVAL proposal for a station staff card/pass action (execution_locked=true)."""
+    allowed_types = {
+        "create_transit_service": "Create transit service",
+        "push_pending_topup": "Push pending top-up to card",
+        "issue_one_journey_pass": "Issue one-journey pass",
+    }
+    if req.action_type not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported action_type '{req.action_type}'. Allowed: {list(allowed_types.keys())}",
+        )
+
+    diag = diagnose_card(req.card_suffix)
+    real_ref = diag.get("card_ref") or f"XXXX{req.card_suffix[-4:].upper()}"
+    vault = PrivacyVault(session_id="station_action")
+    card_token = vault.get_or_create_token("CARD_REF", real_ref, masked_preview=real_ref, source="station_action")
+    gate_label = req.gate_id or diag.get("latest_gate") or "Counter"
+
+    proposal = approval_store.create_proposal(
+        title=f"{allowed_types[req.action_type]} — {req.station} ({card_token})",
+        action_type=req.action_type,
+        problem=f"Station {req.station}, Gate {gate_label}, Card {card_token}: verdict '{diag.get('verdict', 'unresolved')}'",
+        evidence=json.dumps({
+            "station": req.station,
+            "gate_id": gate_label,
+            "card_token": card_token,
+            "staff_id": req.staff_id,
+            "latest_decline_code": diag.get("latest_decline_code"),
+        }),
+        likely_cause=(diag.get("latest_decline") or {}).get("plain_reason_en") or "Station staff manual intervention requested.",
+        recommended_action=f"{allowed_types[req.action_type]} at {req.station} (Gate {gate_label}) for {card_token} by {req.staff_id}.",
+        created_by=req.staff_id,
+        suggested_owner=(diag.get("latest_decline") or {}).get("owner") or "SMRC",
+        priority="P1 - High",
+    )
+
+    return {
+        "success": True,
+        "message": "Queued for approval",
+        "proposal_id": proposal["proposal_id"],
+        "status": proposal["status"],
+        "execution_locked": proposal["execution_locked"],
+        "card_token": card_token,
+        "proposal": proposal,
+    }
+
+
+@app.post("/api/station/classify")
+async def classify_station_issue(req: StationClassifyRequest):
+    """Stretch endpoint: classify free-text problem into the most likely decline_code via PrivacyVault."""
+    try:
+        return classify_station_problem(req.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@app.post("/api/assistant/message")
+async def post_assistant_message(req: AssistantMessageRequest):
+    """Commuter Assistant chat endpoint (3 tools only, no SQL)."""
+    try:
+        return handle_assistant_message(session_id=req.session_id, text=req.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+# ==========================================
+# Block 11: Complaints Routing & Issuer Scorecard APIs (Phase 5)
+# ==========================================
+
+@app.post("/api/complaints/classify")
+async def run_complaint_classification(reclassify: bool = Query(False, description="Re-run classification across all complaints")):
+    """Classify unclassified commuter complaints and route them to owners."""
+    return classify_complaints(reclassify=reclassify)
+
+
+@app.get("/api/complaints")
+async def get_complaints_list(
+    theme: Optional[str] = Query(None, description="Filter by complaint theme"),
+    owner: Optional[str] = Query(None, description="Filter by routed owner"),
+    bank: Optional[str] = Query(None, description="Filter by issuer bank"),
+):
+    """List commuter complaints with optional theme, owner, and bank filters."""
+    return list_complaints(theme=theme, owner=owner, bank=bank)
+
+
+@app.get("/api/issuer/{bank}/scorecard")
+async def get_bank_scorecard(bank: str):
+    """Return own-cards-only NCMC scorecard and all-bank benchmark for one issuer bank."""
+    data = get_issuer_scorecard(bank)
+    if data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown issuer bank '{bank}' or transit dataset unavailable.",
+        )
+    return data
+
+
+# ==========================================
+# Block 12: Weekly MD Executive Scorecard (Phase 6)
+# ==========================================
+
+@app.get("/api/transit/scorecard")
+async def get_transit_scorecard_json(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
+    """Return weekly NCMC MD scorecard JSON (SQL metrics + optional AI board commentary)."""
+    try:
+        sc = build_scorecard(week_start=week_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
+
+    commentary = analyst_agent.generate_scorecard_commentary(sc)
+    return {
+        **sc,
+        "commentary": commentary,
+        "commentary_label": "AI-drafted commentary, check before sending" if commentary else None,
+    }
+
+
+@app.get("/transit/scorecard", response_class=HTMLResponse)
+async def get_transit_scorecard_html(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
+    """Return standalone A4-printable HTML scorecard page (inline CSS, no external assets)."""
+    try:
+        sc = build_scorecard(week_start=week_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
+
+    commentary = analyst_agent.generate_scorecard_commentary(sc)
+    return HTMLResponse(content=render_scorecard_html(sc, commentary=commentary))
+
+
+@app.get("/api/issuer/{bank}/declines")
+async def get_bank_declines(
+    bank: str,
+    since: Optional[str] = Query(None, description="ISO timestamp lower bound (e.g. 2026-08-05T00:00:00)"),
+):
+    """Stretch feed: return declined NCMC taps for one issuer bank with card token and plain reason."""
+    data = get_issuer_declines_feed(bank, since=since)
+    if data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown issuer bank '{bank}'.",
+        )
+    return data
+
+
+# ==========================================
+# Block 12: Weekly MD Executive Scorecard (Phase 6)
+# ==========================================
+
+@app.get("/api/transit/scorecard")
+async def get_transit_scorecard_json(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
+    """Return weekly NCMC MD scorecard JSON (SQL metrics + optional AI board commentary)."""
+    try:
+        sc = build_scorecard(week_start=week_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
+
+    commentary = analyst_agent.generate_scorecard_commentary(sc)
+    return {
+        **sc,
+        "commentary": commentary,
+        "commentary_label": "AI-drafted commentary, check before sending" if commentary else None,
+    }
+
+
+@app.get("/transit/scorecard", response_class=HTMLResponse)
+async def get_transit_scorecard_html(week_start: Optional[str] = Query(None, description="Optional YYYY-MM-DD week start")):
+    """Return standalone A4-printable HTML scorecard page (inline CSS, no external assets)."""
+    try:
+        sc = build_scorecard(week_start=week_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid week_start: {exc}")
+
+    commentary = analyst_agent.generate_scorecard_commentary(sc)
+    return HTMLResponse(content=render_scorecard_html(sc, commentary=commentary))
 
 

@@ -1288,6 +1288,96 @@ class DeclineAnalystAgent:
 
         return "\n".join(lines)
 
+    def generate_defect_description(self, evidence_pack: Dict[str, Any]) -> tuple:
+        """Ask the active LLM provider ONLY to write a short defect description from a SQL JSON evidence pack.
+
+        Falls back to a deterministic template if no LLM provider is configured or the call fails.
+        """
+        counts = evidence_pack.get("counts", {})
+        dr = evidence_pack.get("date_range", {})
+        fw_list = [f.get("gate_firmware") for f in evidence_pack.get("affected_firmware", []) if f.get("gate_firmware")]
+        top_gates = [
+            f"{g.get('gate_id')} ({g.get('station')}, {g.get('code_declines')}/{g.get('taps')})"
+            for g in evidence_pack.get("affected_gates", [])[:4]
+        ]
+        dur = evidence_pack.get("tap_duration_distribution_ms", {})
+        succ_med = (dur.get("success") or {}).get("median")
+        dec_med = (dur.get("cohort_decline") or {}).get("median")
+
+        template_desc = (
+            f"[{str(evidence_pack.get('severity', 'medium')).upper()}] "
+            f"{evidence_pack.get('card_type', 'NCMC')} defect '{evidence_pack.get('decline_code')}' "
+            f"(Owner: {evidence_pack.get('owner')}) on {evidence_pack.get('cohort')}: "
+            f"{counts.get('cohort_code_declines')}/{counts.get('cohort_taps')} taps failed "
+            f"({counts.get('cohort_rate_pct')}% vs {counts.get('fleet_rate_pct')}% fleet baseline, "
+            f"{counts.get('rate_ratio_x')}x) between {dr.get('start')} and {dr.get('end')}. "
+            f"Affected firmware: {', '.join(fw_list) or 'N/A'}. "
+            f"Top gates: {', '.join(top_gates) or 'N/A'}. "
+            f"Median tap duration: {dec_med if dec_med is not None else 'N/A'} ms (decline) vs "
+            f"{succ_med if succ_med is not None else 'N/A'} ms (success)."
+        )
+
+        prompt = (
+            "Write a concise 2-3 sentence vendor defect ticket description using ONLY the exact numbers, "
+            "gates, firmware, dates, and owner in this JSON evidence pack. Do not invent any metrics:\n\n"
+            + json.dumps(evidence_pack, indent=2)
+        )
+        text, src = self._generate_plain_text(prompt, max_tokens=512)
+        if text:
+            return text, src
+        return template_desc, "template"
+
+    def _generate_plain_text(self, prompt: str, max_tokens: int = 512) -> tuple:
+        """Dispatch a single tool-free text-generation call to the active configured LLM provider."""
+        try:
+            if self.provider == "gemini" and self.is_configured:
+                client = self.get_client()
+                if client is not None:
+                    resp = client.models.generate_content(model=self.model_name, contents=prompt)
+                    text = (getattr(resp, "text", "") or "").strip()
+                    if text:
+                        return text, "gemini"
+
+            elif self.provider == "openai" and self.is_openai_configured:
+                resp = self.openai_client._call_chat_api(
+                    messages=[{"role": "user", "content": prompt}],
+                    tools=None,
+                    timeout=settings.LLM_TIMEOUT_SECONDS,
+                )
+                choices = resp.get("choices") or []
+                text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                if text:
+                    return text, "openai"
+
+            elif self.provider == "anthropic" and self.is_anthropic_configured:
+                sdk = self.anthropic_client._build_client()
+                resp = sdk.beta.messages.create(
+                    model=self.anthropic_model,
+                    max_tokens=max_tokens,
+                    messages=[{"role": "user", "content": prompt}],
+                    output_config={"effort": self.anthropic_client.effort},
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                )
+                text = _extract_text_from_blocks(getattr(resp, "content", None))
+                if text:
+                    return text, "anthropic"
+        except Exception as exc:
+            logger.warning("Plain LLM text generation failed (%s).", exc)
+        return None, None
+
+    def generate_scorecard_commentary(self, scorecard: Dict[str, Any]) -> Optional[str]:
+        """Return 3 plain sentences for a board reader from scorecard JSON, or None if no LLM is configured."""
+        if not scorecard.get("ready"):
+            return None
+        prompt = (
+            "Write exactly 3 plain sentences summarizing this SMRC NCMC weekly executive scorecard "
+            "for a metro board reader, using ONLY the numbers in this JSON (no card references, no jargon):\n\n"
+            + json.dumps(scorecard, indent=2)
+        )
+        text, _ = self._generate_plain_text(prompt, max_tokens=256)
+        return text
+
 
 # Default singleton instance
 analyst_agent = DeclineAnalystAgent()

@@ -8,6 +8,8 @@ let chartApprovalTime = null;
 let chartResponseCodes = null;
 let chartNetwork = null;
 let chartChannel = null;
+let chartOpsFirmware = null;
+let chartBankCodes = null;
 
 // Global state
 let currentFindings = [];
@@ -24,6 +26,10 @@ document.addEventListener("DOMContentLoaded", () => {
   initIntegrationsDashboard();
   initRoleSwitcher();
   initActionApprovalFramework();
+  initOpsDashboard();
+  initStationDesk();
+  initCommuterAssistant();
+  initBanksAndComplaints();
   refreshAllDashboardData();
 });
 
@@ -73,8 +79,30 @@ function initNavigation() {
         fetchIntegrationsOverview();
         fetchIntegrationActivities();
       }
+      // If switching to Ops, refresh NCMC gate health and anomalies
+      if (targetTab === "ops") {
+        fetchOpsData();
+      }
+      // If switching to Banks, refresh scorecard & complaints
+      if (targetTab === "banks") {
+        fetchBankScorecard();
+        fetchComplaintsList();
+      }
+      // If switching to MD scorecard, reload embedded standalone page
+      if (targetTab === "md-scorecard") {
+        const iframe = document.getElementById("md-scorecard-iframe");
+        if (iframe) iframe.src = `/transit/scorecard?_=${Date.now()}`;
+      }
     });
   });
+
+  const mdRefreshBtn = document.getElementById("md-scorecard-refresh-btn");
+  if (mdRefreshBtn) {
+    mdRefreshBtn.addEventListener("click", () => {
+      const iframe = document.getElementById("md-scorecard-iframe");
+      if (iframe) iframe.src = `/transit/scorecard?_=${Date.now()}`;
+    });
+  }
 
   // "Go to AI Investigation" shortcut button from Findings empty state
   const goToInvestBtn = document.getElementById("go-to-investigate-btn");
@@ -2626,6 +2654,722 @@ async function reviewProposalAction(proposalId, decision) {
     fetchActionProposals();
   } catch (err) {
     alert(`⚠️ Error: ${err.message}`);
+  }
+}
+
+// ==========================================
+// Phase 3: Transit Ops Dashboard & Alerts
+// ==========================================
+
+let opsGatesRows = [];
+let opsSortCol = "decline_rate";
+let opsSortAsc = false;
+const opsDraftedTickets = {};
+
+function initOpsDashboard() {
+  const refreshBtn = document.getElementById("ops-refresh-btn");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", fetchOpsData);
+  }
+
+  document.querySelectorAll("#ops-gates-table .ops-sort-th").forEach((th) => {
+    th.addEventListener("click", () => {
+      const col = th.getAttribute("data-sort");
+      if (!col) return;
+      if (opsSortCol === col) {
+        opsSortAsc = !opsSortAsc;
+      } else {
+        opsSortCol = col;
+        opsSortAsc = ["gate_id", "station", "gate_vendor", "gate_firmware"].includes(col);
+      }
+      renderOpsGatesTable();
+    });
+  });
+
+  fetchOpsData();
+}
+
+async function fetchOpsData() {
+  try {
+    const [gatesResp, fwResp, anomResp] = await Promise.all([
+      fetch("/api/ops/gates?media=NCMC"),
+      fetch("/api/ops/firmware?media=NCMC"),
+      fetch("/api/ops/anomalies"),
+    ]);
+
+    const gatesData = await gatesResp.json();
+    const fwData = await fwResp.json();
+    const anomData = await anomResp.json();
+
+    const summary = gatesData.summary || {};
+    const anomalies = anomData.anomalies || [];
+
+    const succEl = document.getElementById("ops-kpi-ncmc-success");
+    const declEl = document.getElementById("ops-kpi-ncmc-decline");
+    const otherEl = document.getElementById("ops-kpi-other-decline");
+    const alertsEl = document.getElementById("ops-kpi-open-alerts");
+    const ncmcTapsEl = document.getElementById("ops-kpi-ncmc-taps");
+    const ncmcDeclEl = document.getElementById("ops-kpi-ncmc-declines");
+    const otherTapsEl = document.getElementById("ops-kpi-other-taps");
+    const threshEl = document.getElementById("ops-fleet-2x-threshold");
+
+    if (succEl) succEl.textContent = summary.media_success_rate !== undefined ? `${summary.media_success_rate}%` : "--";
+    if (declEl) declEl.textContent = summary.media_decline_rate !== undefined ? `${summary.media_decline_rate}%` : "--";
+    if (otherEl) otherEl.textContent = summary.other_media_decline_rate !== undefined ? `${summary.other_media_decline_rate}%` : "--";
+    if (alertsEl) alertsEl.textContent = String(anomalies.length);
+    if (ncmcTapsEl && summary.media_taps !== undefined) ncmcTapsEl.textContent = `${summary.media_taps} NCMC taps`;
+    if (ncmcDeclEl && summary.media_declines !== undefined) ncmcDeclEl.textContent = `${summary.media_declines} declined`;
+    if (otherTapsEl && summary.other_media_taps !== undefined) otherTapsEl.textContent = `${summary.other_media_taps} non-NCMC taps`;
+    if (threshEl && gatesData.fleet_threshold_2x !== undefined) threshEl.textContent = String(gatesData.fleet_threshold_2x);
+
+    opsGatesRows = gatesData.gates || [];
+    renderOpsGatesTable();
+    renderOpsFirmwareChart(fwData.firmware || []);
+    renderOpsAlerts(anomalies);
+  } catch (err) {
+    console.debug("Error loading Ops data:", err);
+  }
+}
+
+function renderOpsGatesTable() {
+  const tbody = document.getElementById("ops-gates-tbody");
+  if (!tbody) return;
+
+  if (!opsGatesRows.length) {
+    tbody.innerHTML = '<tr><td colspan="10" style="padding: 16px; text-align: center; color: var(--text-muted);">No NCMC gate transactions loaded.</td></tr>';
+    return;
+  }
+
+  const sorted = [...opsGatesRows].sort((a, b) => {
+    let va;
+    let vb;
+    if (["READ_TIMEOUT", "SVC_NOT_CREATED", "INSUFF_OFFLINE_BAL"].includes(opsSortCol)) {
+      va = (a.decline_code_rates && a.decline_code_rates[opsSortCol]) || 0;
+      vb = (b.decline_code_rates && b.decline_code_rates[opsSortCol]) || 0;
+    } else {
+      va = a[opsSortCol];
+      vb = b[opsSortCol];
+    }
+    if (typeof va === "number" && typeof vb === "number") {
+      return opsSortAsc ? va - vb : vb - va;
+    }
+    return opsSortAsc
+      ? String(va || "").localeCompare(String(vb || ""))
+      : String(vb || "").localeCompare(String(va || ""));
+  });
+
+  tbody.innerHTML = sorted.map((g) => {
+    const rates = g.decline_code_rates || {};
+    const redStyle = g.above_2x_fleet
+      ? "background: #fee2e2; color: #991b1b; font-weight: 700;"
+      : "font-weight: 600;";
+    return `
+      <tr style="border-bottom: 1px solid var(--border-color);">
+        <td style="padding: 8px; font-weight: 600;">${escapeHtml(g.gate_id)}</td>
+        <td style="padding: 8px;">${escapeHtml(g.station)}</td>
+        <td style="padding: 8px;">${escapeHtml(g.gate_vendor)}</td>
+        <td style="padding: 8px;"><code>${escapeHtml(g.gate_firmware)}</code></td>
+        <td style="padding: 8px;">${g.taps}</td>
+        <td style="padding: 8px;">${g.declines}</td>
+        <td style="padding: 8px; ${redStyle}">${g.decline_rate}%</td>
+        <td style="padding: 8px;">${rates.READ_TIMEOUT || 0}%</td>
+        <td style="padding: 8px;">${rates.SVC_NOT_CREATED || 0}%</td>
+        <td style="padding: 8px;">${rates.INSUFF_OFFLINE_BAL || 0}%</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderOpsFirmwareChart(firmwareList) {
+  const canvas = document.getElementById("ops-firmware-chart");
+  if (!canvas || typeof Chart === "undefined") return;
+
+  if (chartOpsFirmware) {
+    chartOpsFirmware.destroy();
+    chartOpsFirmware = null;
+  }
+
+  const labels = firmwareList.map((f) => `${f.gate_firmware} (${f.gate_vendor || ""})`);
+  const totalRates = firmwareList.map((f) => f.decline_rate);
+  const timeoutRates = firmwareList.map((f) => (f.decline_code_rates && f.decline_code_rates.READ_TIMEOUT) || 0);
+
+  chartOpsFirmware = new Chart(canvas.getContext("2d"), {
+    type: "bar",
+    data: {
+      labels: labels,
+      datasets: [
+        {
+          label: "Total NCMC Decline Rate (%)",
+          data: totalRates,
+          backgroundColor: "#3b82f6",
+          borderRadius: 4,
+        },
+        {
+          label: "READ_TIMEOUT Rate (%)",
+          data: timeoutRates,
+          backgroundColor: "#dc2626",
+          borderRadius: 4,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        y: {
+          beginAtZero: true,
+          ticks: { callback: (v) => `${v}%` },
+        },
+      },
+    },
+  });
+}
+
+function renderOpsAlerts(anomalies) {
+  const listEl = document.getElementById("ops-alerts-list");
+  if (!listEl) return;
+
+  if (!anomalies.length) {
+    listEl.innerHTML = '<div style="padding: 12px; color: var(--text-muted); font-size: 0.85rem;">No active anomalies above 3x threshold.</div>';
+    return;
+  }
+
+  listEl.innerHTML = anomalies.map((a) => {
+    const isHigh = a.severity === "high";
+    const sevBg = isHigh ? "#fee2e2" : "#fef3c7";
+    const sevFg = isHigh ? "#991b1b" : "#92400e";
+    const drafted = opsDraftedTickets[a.id];
+
+    const draftBox = drafted ? `
+      <div style="margin-top: 10px; padding: 10px; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; font-size: 0.78rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; flex-wrap: wrap; gap: 4px;">
+          <strong>Proposal: <code>${escapeHtml(drafted.proposal.proposal_id)}</code></strong>
+          <span style="background: #fef3c7; color: #92400e; padding: 2px 6px; border-radius: 4px; font-weight: 600;">
+            ${escapeHtml(drafted.proposal.status)} (execution_locked: ${drafted.proposal.execution_locked})
+          </span>
+        </div>
+        <div style="color: var(--text-primary); line-height: 1.45;">${escapeHtml(drafted.defect_description)}</div>
+      </div>
+    ` : "";
+
+    return `
+      <div style="padding: 12px; border: 1px solid var(--border-color); border-radius: 8px; background: #fff;">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap;">
+          <div>
+            <span style="display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; background: ${sevBg}; color: ${sevFg}; margin-right: 6px;">
+              ${escapeHtml(a.severity)}
+            </span>
+            <strong style="font-size: 0.86rem;">${escapeHtml(a.cohort)}</strong>
+            <code style="margin-left: 4px; font-size: 0.78rem;">${escapeHtml(a.decline_code)}</code>
+          </div>
+          <button type="button" class="btn btn-xs btn-outline-primary ops-draft-ticket-btn" data-anomaly-id="${escapeHtml(a.id)}">
+            Draft vendor ticket
+          </button>
+        </div>
+        <div style="margin-top: 6px; font-size: 0.78rem; color: var(--text-secondary);">
+          Cohort: <strong>${a.cohort_rate}%</strong> (${a.declines}/${a.taps} taps) vs Fleet: <strong>${a.fleet_rate}%</strong> (${a.ratio}x) &bull; Owner: <strong>${escapeHtml(a.owner)}</strong>
+        </div>
+        ${draftBox}
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".ops-draft-ticket-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-anomaly-id");
+      if (!id) return;
+      btn.disabled = true;
+      btn.textContent = "Drafting...";
+      try {
+        const resp = await fetch(`/api/ops/anomalies/${encodeURIComponent(id)}/ticket`, { method: "POST" });
+        const data = await resp.json();
+        if (resp.ok && data.success) {
+          opsDraftedTickets[id] = data;
+          renderOpsAlerts(anomalies);
+          fetchActionProposals();
+        } else {
+          alert(data.detail || "Failed to draft vendor ticket.");
+          btn.disabled = false;
+          btn.textContent = "Draft vendor ticket";
+        }
+      } catch (err) {
+        alert(`Error drafting ticket: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = "Draft vendor ticket";
+      }
+    });
+  });
+}
+
+// ==========================================
+// Phase 4: Station Staff Desk & Commuter Assistant
+// ==========================================
+
+function _ownerBadgeColors(owner) {
+  const o = (owner || "").toLowerCase();
+  if (o.includes("afc")) return { bg: "#fee2e2", fg: "#991b1b" };
+  if (o.includes("issuer")) return { bg: "#fef3c7", fg: "#92400e" };
+  return { bg: "#e0f2fe", fg: "#075985" };
+}
+
+function initStationDesk() {
+  const cardInput = document.getElementById("station-card-input");
+  const lookupBtn = document.getElementById("station-lookup-btn");
+  const stationSelect = document.getElementById("station-select");
+  const msgEl = document.getElementById("station-lookup-message");
+  const resultCard = document.getElementById("station-result-card");
+  const copyBtn = document.getElementById("station-copy-script-btn");
+  const problemInput = document.getElementById("station-problem-input");
+  const classifyBtn = document.getElementById("station-classify-btn");
+  const classifyResultEl = document.getElementById("station-classify-result");
+
+  let currentStationData = null;
+
+  async function lookupCard(suffixOverride) {
+    const raw = (suffixOverride || (cardInput ? cardInput.value : "") || "").trim();
+    if (!raw) {
+      if (msgEl) msgEl.textContent = "Enter the last 4 characters of an NCMC card.";
+      return;
+    }
+    if (msgEl) msgEl.textContent = "Looking up card...";
+    try {
+      const resp = await fetch(`/api/station/card/${encodeURIComponent(raw)}`);
+      const data = await resp.json();
+
+      if (!data.found) {
+        if (resultCard) resultCard.style.display = "none";
+        if (msgEl) msgEl.innerHTML = `<span style="color: #dc2626;">${escapeHtml(data.error || "Card not found.")}</span>`;
+        return;
+      }
+
+      if (data.multiple_matches) {
+        if (resultCard) resultCard.style.display = "none";
+        if (msgEl) {
+          msgEl.innerHTML = `Multiple matching cards: ${(data.matches || [])
+            .map((m) => `<button type="button" class="btn btn-xs btn-outline-primary station-pick-ref" data-ref="${escapeHtml(m)}" style="margin-right: 6px;">${escapeHtml(m)}</button>`)
+            .join("")}`;
+          msgEl.querySelectorAll(".station-pick-ref").forEach((b) => {
+            b.addEventListener("click", () => {
+              if (cardInput) cardInput.value = b.getAttribute("data-ref");
+              lookupCard(b.getAttribute("data-ref"));
+            });
+          });
+        }
+        return;
+      }
+
+      currentStationData = data;
+      if (msgEl) msgEl.textContent = "";
+      if (resultCard) resultCard.style.display = "block";
+
+      const refEl = document.getElementById("station-card-ref");
+      const bankEl = document.getElementById("station-issuer-bank");
+      const flagsEl = document.getElementById("station-flags-label");
+      const verdictEl = document.getElementById("station-verdict");
+      const ownerBadge = document.getElementById("station-owner-badge");
+      const scriptEnEl = document.getElementById("station-script-en");
+      const scriptHiEl = document.getElementById("station-script-hi");
+      const actionsListEl = document.getElementById("station-actions-list");
+      const actionStatusEl = document.getElementById("station-action-status");
+      const contactBoxEl = document.getElementById("station-contact-box");
+      const tapsBody = document.getElementById("station-taps-tbody");
+
+      if (refEl) refEl.textContent = data.card_ref || "--";
+      if (bankEl) bankEl.textContent = data.issuer_bank || "Unknown";
+      const fl = data.flags || {};
+      if (flagsEl) {
+        flagsEl.textContent = `first_transit_tap=${fl.first_transit_tap ?? "NULL"}, online_topup_pending=${fl.online_topup_pending ?? "NULL"}`;
+      }
+      if (verdictEl) verdictEl.textContent = data.verdict || "--";
+
+      if (ownerBadge) {
+        const colors = _ownerBadgeColors(data.owner);
+        ownerBadge.style.background = colors.bg;
+        ownerBadge.style.color = colors.fg;
+        ownerBadge.textContent = `Owner: ${data.owner || "SMRC"}`;
+      }
+
+      const script = data.commuter_script || {};
+      if (scriptEnEl) scriptEnEl.textContent = `EN: ${script.en || ""}`;
+      if (scriptHiEl) scriptHiEl.textContent = `HI: ${script.hi || ""}`;
+      if (actionStatusEl) actionStatusEl.textContent = "";
+
+      const contact = data.escalation_contact || {};
+      if (contactBoxEl) {
+        contactBoxEl.innerHTML = `
+          <div><strong>${escapeHtml(contact.name || "SMRC Support")}</strong> (${escapeHtml(contact.role || "")})</div>
+          <div>Phone: <code>${escapeHtml(contact.phone || "N/A")}</code></div>
+          <div>SLA: <strong>${contact.sla_hours ?? "--"} hours</strong></div>
+        `;
+      }
+
+      if (tapsBody) {
+        tapsBody.innerHTML = (data.taps || []).map((t) => {
+          const resStyle = t.result === "DECLINED" ? "color: #dc2626; font-weight: 700;" : "color: #16a34a; font-weight: 600;";
+          return `
+            <tr style="border-bottom: 1px solid var(--border-color);">
+              <td style="padding: 7px 8px;">${escapeHtml(t.time)}</td>
+              <td style="padding: 7px 8px;">${escapeHtml(t.station)}</td>
+              <td style="padding: 7px 8px;">${escapeHtml(t.gate)}</td>
+              <td style="padding: 7px 8px;"><code>${escapeHtml(t.firmware)}</code></td>
+              <td style="padding: 7px 8px; ${resStyle}">${escapeHtml(t.result)}</td>
+              <td style="padding: 7px 8px;"><code>${escapeHtml(t.decline_code || "-")}</code></td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      if (actionsListEl) {
+        const actions = data.allowed_actions || [];
+        if (!actions.length) {
+          actionsListEl.innerHTML = '<span style="font-size: 0.82rem; color: var(--text-muted);">No remedial action needed.</span>';
+        } else {
+          actionsListEl.innerHTML = actions
+            .map((a) => `<button type="button" class="btn btn-sm btn-primary station-action-btn" data-action="${escapeHtml(a.action_type)}">${escapeHtml(a.label)}</button>`)
+            .join("");
+
+          actionsListEl.querySelectorAll(".station-action-btn").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const actionType = btn.getAttribute("data-action");
+              btn.disabled = true;
+              try {
+                const actResp = await fetch("/api/station/action", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    card_suffix: data.card_ref || data.card_suffix,
+                    action_type: actionType,
+                    station: stationSelect ? stationSelect.value : "Sagar Central",
+                    gate_id: data.latest_gate || "Counter",
+                    staff_id: "station_staff_01",
+                  }),
+                });
+                const actData = await actResp.json();
+                if (actResp.ok && actData.success) {
+                  if (actionStatusEl) {
+                    actionStatusEl.innerHTML = `<span style="color: #047857; font-weight: 700;">Queued for approval</span> &bull; Proposal ID: <code>${escapeHtml(actData.proposal_id)}</code> (<code>${escapeHtml(actData.status)}</code>, execution_locked: ${actData.execution_locked})`;
+                  }
+                  fetchActionProposals();
+                } else {
+                  if (actionStatusEl) actionStatusEl.textContent = actData.detail || "Action queueing failed.";
+                }
+              } catch (err) {
+                if (actionStatusEl) actionStatusEl.textContent = `Error: ${err.message}`;
+              } finally {
+                btn.disabled = false;
+              }
+            });
+          });
+        }
+      }
+    } catch (err) {
+      if (msgEl) msgEl.textContent = `Lookup error: ${err.message}`;
+    }
+  }
+
+  if (lookupBtn) {
+    lookupBtn.addEventListener("click", () => lookupCard());
+  }
+  if (cardInput) {
+    cardInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        lookupCard();
+      }
+    });
+  }
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      if (!currentStationData || !currentStationData.commuter_script) return;
+      const full = `${currentStationData.commuter_script.en}\n\n${currentStationData.commuter_script.hi}`;
+      try {
+        await navigator.clipboard.writeText(full);
+        copyBtn.textContent = "Copied ✓";
+        setTimeout(() => { copyBtn.textContent = "Copy Script"; }, 1500);
+      } catch (e) {
+        copyBtn.textContent = "Copy failed";
+      }
+    });
+  }
+
+  if (classifyBtn && problemInput) {
+    classifyBtn.addEventListener("click", async () => {
+      const txt = problemInput.value.trim();
+      if (!txt) return;
+      classifyBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/station/classify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: txt }),
+        });
+        const data = await resp.json();
+        if (classifyResultEl) {
+          classifyResultEl.innerHTML = resp.ok
+            ? `Likely Code: <code>${escapeHtml(data.decline_code)}</code> — ${escapeHtml(data.reason)}`
+            : `<span style="color: #dc2626;">${escapeHtml(data.detail || "Classification failed")}</span>`;
+        }
+      } catch (err) {
+        if (classifyResultEl) classifyResultEl.textContent = `Error: ${err.message}`;
+      } finally {
+        classifyBtn.disabled = false;
+      }
+    });
+  }
+}
+
+function initCommuterAssistant() {
+  const form = document.getElementById("assistant-chat-form");
+  const input = document.getElementById("assistant-chat-input");
+  const stream = document.getElementById("assistant-chat-stream");
+  const sendBtn = document.getElementById("assistant-send-btn");
+  const sessionId = `commuter_${Date.now().toString(36)}`;
+
+  function formatAssistantReply(text) {
+    return escapeHtml(text)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\n/g, "<br>");
+  }
+
+  function appendBubble(role, text) {
+    if (!stream) return;
+    const bubble = document.createElement("div");
+    const isUser = role === "user";
+    bubble.style.cssText = isUser
+      ? "align-self: flex-end; max-width: 85%; background: #dcf8c6; color: #0f172a; padding: 9px 12px; border-radius: 10px; box-shadow: 0 1px 1px rgba(0,0,0,0.08); font-size: 0.86rem;"
+      : "align-self: flex-start; max-width: 85%; background: #ffffff; color: #0f172a; padding: 9px 12px; border-radius: 10px; box-shadow: 0 1px 1px rgba(0,0,0,0.08); font-size: 0.86rem; line-height: 1.45;";
+    bubble.innerHTML = isUser ? escapeHtml(text) : formatAssistantReply(text);
+    stream.appendChild(bubble);
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  document.querySelectorAll(".assistant-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const txt = chip.getAttribute("data-text");
+      if (input && txt) {
+        input.value = txt;
+        input.focus();
+      }
+    });
+  });
+
+  if (form && input) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+
+      appendBubble("user", text);
+      input.value = "";
+      if (sendBtn) sendBtn.disabled = true;
+
+      try {
+        const resp = await fetch("/api/assistant/message", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, text: text }),
+        });
+        const data = await resp.json();
+        appendBubble("assistant", resp.ok ? (data.reply || "Done.") : (data.detail || "Unable to respond."));
+      } catch (err) {
+        appendBubble("assistant", `Error: ${err.message}`);
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    });
+  }
+}
+
+// ==========================================
+// Phase 5: Banks Scorecard & Complaints Routing
+// ==========================================
+
+function _themeChipHtml(theme) {
+  const t = theme || "unclassified";
+  const palette = {
+    top_up_not_reflected: { bg: "#fef3c7", fg: "#92400e" },
+    first_use_not_activated: { bg: "#fee2e2", fg: "#991b1b" },
+    card_not_read: { bg: "#fce7f3", fg: "#9d174d" },
+    refund_or_double_deduction: { bg: "#ede9fe", fg: "#5b21b6" },
+    staff_awareness: { bg: "#e0f2fe", fg: "#075985" },
+    qr_or_token: { bg: "#dcfce7", fg: "#166534" },
+    other: { bg: "#f1f5f9", fg: "#475569" },
+    unclassified: { bg: "#f1f5f9", fg: "#64748b" },
+  };
+  const c = palette[t] || palette.other;
+  return `<span style="display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; background: ${c.bg}; color: ${c.fg};">${escapeHtml(t)}</span>`;
+}
+
+function initBanksAndComplaints() {
+  const bankSelect = document.getElementById("banks-select");
+  const subScorecardBtn = document.getElementById("banks-subtab-scorecard");
+  const subComplaintsBtn = document.getElementById("banks-subtab-complaints");
+  const viewScorecard = document.getElementById("banks-view-scorecard");
+  const viewComplaints = document.getElementById("banks-view-complaints");
+  const classifyBtn = document.getElementById("complaints-classify-btn");
+  const themeFilter = document.getElementById("complaints-filter-theme");
+
+  function setSubView(mode) {
+    const isComp = mode === "complaints";
+    if (viewScorecard) viewScorecard.style.display = isComp ? "none" : "block";
+    if (viewComplaints) viewComplaints.style.display = isComp ? "block" : "none";
+    if (subScorecardBtn && subComplaintsBtn) {
+      subScorecardBtn.className = isComp ? "btn btn-sm btn-outline-secondary" : "btn btn-sm btn-primary";
+      subScorecardBtn.style.background = isComp ? "transparent" : "";
+      subComplaintsBtn.className = isComp ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+      subComplaintsBtn.style.background = isComp ? "" : "transparent";
+    }
+    if (isComp) {
+      fetchComplaintsList();
+    } else {
+      fetchBankScorecard();
+    }
+  }
+
+  if (subScorecardBtn) subScorecardBtn.addEventListener("click", () => setSubView("scorecard"));
+  if (subComplaintsBtn) subComplaintsBtn.addEventListener("click", () => setSubView("complaints"));
+  if (bankSelect) bankSelect.addEventListener("change", fetchBankScorecard);
+  if (themeFilter) themeFilter.addEventListener("change", fetchComplaintsList);
+
+  if (classifyBtn) {
+    classifyBtn.addEventListener("click", async () => {
+      classifyBtn.disabled = true;
+      classifyBtn.textContent = "Classifying...";
+      try {
+        const resp = await fetch("/api/complaints/classify", { method: "POST" });
+        const data = await resp.json();
+        const statusEl = document.getElementById("complaints-sanity-status");
+        if (statusEl && resp.ok) {
+          const flagged = (data.sanity_check || []).filter((s) => s.flagged_over_50pct).map((s) => s.theme);
+          statusEl.textContent = `Classified ${data.classified_count} rows via ${data.method_used}. Total: ${data.total_complaints}.` +
+            (flagged.length ? ` Flagged (>50% drift): ${flagged.join(", ")}` : " All themes within 50% of baseline.");
+        }
+        await fetchComplaintsList();
+        await fetchBankScorecard();
+      } catch (err) {
+        alert(`Classification error: ${err.message}`);
+      } finally {
+        classifyBtn.disabled = false;
+        classifyBtn.textContent = "Classify";
+      }
+    });
+  }
+}
+
+async function fetchBankScorecard() {
+  const bankSelect = document.getElementById("banks-select");
+  const bank = bankSelect ? bankSelect.value : "Godavari Bank";
+  try {
+    const [scResp, compResp] = await Promise.all([
+      fetch(`/api/issuer/${encodeURIComponent(bank)}/scorecard`),
+      fetch(`/api/complaints?bank=${encodeURIComponent(bank)}`),
+    ]);
+    if (!scResp.ok) return;
+    const sc = await scResp.json();
+    const bench = sc.benchmark_all_banks || {};
+
+    const kpiSuccess = document.getElementById("bank-kpi-success");
+    const benchSuccess = document.getElementById("bank-bench-success");
+    const kpiFirst = document.getElementById("bank-kpi-first-tap");
+    const benchFirst = document.getElementById("bank-bench-first-tap");
+    const kpiSvc = document.getElementById("bank-kpi-svc");
+    const benchSvc = document.getElementById("bank-bench-svc");
+    const kpiTopup = document.getElementById("bank-kpi-topup");
+    const benchTopup = document.getElementById("bank-bench-topup");
+    const chartTitle = document.getElementById("bank-chart-title");
+
+    if (kpiSuccess) kpiSuccess.textContent = `${sc.success_rate}%`;
+    if (benchSuccess) benchSuccess.textContent = `All-bank avg: ${bench.success_rate}% (${sc.taps} taps)`;
+    if (kpiFirst) kpiFirst.textContent = `${sc.first_tap_success_rate}%`;
+    if (benchFirst) benchFirst.textContent = `All-bank avg: ${bench.first_tap_success_rate}% (${sc.first_tap_count} first taps)`;
+    if (kpiSvc) kpiSvc.textContent = `${sc.first_tap_svc_not_created_rate}%`;
+    if (benchSvc) benchSvc.textContent = `All-bank avg: ${bench.first_tap_svc_not_created_rate}%`;
+    if (kpiTopup) kpiTopup.textContent = `${sc.topup_pending_declines} (${sc.topup_pending_decline_rate}%)`;
+    if (benchTopup) benchTopup.textContent = `All-bank avg rate: ${bench.topup_pending_decline_rate}%`;
+    if (chartTitle) chartTitle.textContent = `${sc.bank} — NCMC Decline Codes`;
+
+    const canvas = document.getElementById("bank-decline-codes-chart");
+    if (canvas && typeof Chart !== "undefined") {
+      if (chartBankCodes) {
+        chartBankCodes.destroy();
+        chartBankCodes = null;
+      }
+      const codes = sc.top_decline_codes || [];
+      chartBankCodes = new Chart(canvas.getContext("2d"), {
+        type: "bar",
+        data: {
+          labels: codes.map((c) => c.code),
+          datasets: [{
+            label: "Decline Count",
+            data: codes.map((c) => c.count),
+            backgroundColor: "#2563eb",
+            borderRadius: 4,
+          }],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: { y: { beginAtZero: true } },
+        },
+      });
+    }
+
+    const compBody = document.getElementById("bank-complaints-tbody");
+    if (compBody && compResp.ok) {
+      const cData = await compResp.json();
+      const rows = cData.complaints || [];
+      compBody.innerHTML = rows.length
+        ? rows.map((r) => `
+            <tr style="border-bottom: 1px solid var(--border-color);">
+              <td style="padding: 7px 8px;"><code>${escapeHtml(r.complaint_id)}</code></td>
+              <td style="padding: 7px 8px;">${_themeChipHtml(r.theme)}</td>
+              <td style="padding: 7px 8px;">${escapeHtml(r.channel)}</td>
+              <td style="padding: 7px 8px;">${escapeHtml(r.text)}</td>
+            </tr>
+          `).join("")
+        : '<tr><td colspan="4" style="padding: 12px; color: var(--text-muted);">No complaints naming this bank yet (run Classify in Complaints view).</td></tr>';
+    }
+  } catch (err) {
+    console.debug("Error loading bank scorecard:", err);
+  }
+}
+
+async function fetchComplaintsList() {
+  const themeFilter = document.getElementById("complaints-filter-theme");
+  const selectedTheme = themeFilter ? themeFilter.value : "";
+  const url = selectedTheme ? `/api/complaints?theme=${encodeURIComponent(selectedTheme)}` : "/api/complaints";
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const data = await resp.json();
+
+    const chipsEl = document.getElementById("complaints-theme-chips");
+    if (chipsEl) {
+      const counts = data.theme_counts || {};
+      chipsEl.innerHTML = Object.entries(counts)
+        .map(([th, cnt]) => `${_themeChipHtml(th)} <span style="font-size: 0.76rem; font-weight: 700; margin-right: 8px;">${cnt}</span>`)
+        .join("");
+    }
+
+    const tbody = document.getElementById("complaints-all-tbody");
+    if (tbody) {
+      const rows = data.complaints || [];
+      tbody.innerHTML = rows.map((r) => `
+        <tr style="border-bottom: 1px solid var(--border-color);">
+          <td style="padding: 7px 8px;"><code>${escapeHtml(r.complaint_id)}</code></td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.date || "")}</td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.channel || "")}</td>
+          <td style="padding: 7px 8px;">${_themeChipHtml(r.theme)}</td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.owner || "Unrouted")}</td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.station || "-")}</td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.issuer_bank || "-")}</td>
+          <td style="padding: 7px 8px;">${escapeHtml(r.text || "")}</td>
+        </tr>
+      `).join("");
+    }
+  } catch (err) {
+    console.debug("Error loading complaints list:", err);
   }
 }
 
