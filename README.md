@@ -1,4 +1,4 @@
-# Felix — Transit & NCMC Decline Analyst (SMRC Metro)
+# Felix — Transit & NCMC Decline Analyst
 
 [![Status](https://img.shields.io/badge/Status-Live_Demo-00C853?style=flat-square)](https://felix-payments-agent.onrender.com/)
 [![Interface](https://img.shields.io/badge/Interface-Web_%7C_Slack_%7C_Teams-4A154B?style=flat-square)](https://payments-team-central.slack.com/archives/C0CGRRPPD99)
