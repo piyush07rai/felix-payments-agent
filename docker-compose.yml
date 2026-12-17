@@ -1,5 +1,5 @@
 services:
-  decline-analyst:
+  app:
     build:
       context: .
       dockerfile: Dockerfile

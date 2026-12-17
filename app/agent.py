@@ -12,10 +12,16 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from app.anthropic_client import (
+    AnthropicAnalystClient,
+    ProviderError,
+    ProviderRefusal,
+    _normalize_anthropic_tools,
+)
 from app.audit_logging import log_lifecycle_event
 from app.config import settings
-from app.database import get_transaction_count
-from app.openai_client import OpenAIAnalystClient
+from app.database import get_gate_transaction_count, get_transaction_count
+from app.openai_client import OPENAI_TOOLS, OpenAIAnalystClient
 from app.privacy import (
     PrivacyVault,
     set_active_privacy_vault,
@@ -29,6 +35,18 @@ from app.tools import (
     run_sql,
     set_tool_event_callback,
     reset_tool_event_callback,
+)
+from app.transit.prompts import SYSTEM_INSTRUCTION_TRANSIT
+from app.transit.tools import (
+    TRANSIT_AVAILABLE_TOOLS,
+    TRANSIT_TOOL_MAP,
+    TRANSIT_TOOL_SPECS,
+    get_card_status,
+    get_transit_baseline,
+    lookup_decline_code,
+    run_transit_sql,
+    to_anthropic_tools,
+    to_openai_tools,
 )
 
 logger = logging.getLogger("app.agent")
@@ -119,14 +137,24 @@ class DeclineAnalystAgent:
         provider: Optional[str] = None,
         openai_key: Optional[str] = None,
         openai_model: Optional[str] = None,
+        anthropic_key: Optional[str] = None,
+        anthropic_model: Optional[str] = None,
         enable_failover: Optional[bool] = None,
     ):
-        self.api_key = api_key or settings.GEMINI_API_KEY
+        self.api_key = api_key if api_key is not None else settings.GEMINI_API_KEY
         self.model_name = model or settings.GEMINI_MODEL
         self.provider = (provider or settings.ACTIVE_PROVIDER or "gemini").lower()
         self.openai_model = openai_model or settings.OPENAI_MODEL or "gpt-4o-mini"
+        self.anthropic_model = anthropic_model or settings.ANTHROPIC_MODEL or "claude-opus-5-5"
         self.enable_failover = enable_failover if enable_failover is not None else settings.ENABLE_AUTO_FAILOVER
-        self.openai_client = OpenAIAnalystClient(api_key=openai_key or settings.OPENAI_API_KEY, model=self.openai_model)
+        self.openai_client = OpenAIAnalystClient(
+            api_key=openai_key if openai_key is not None else settings.OPENAI_API_KEY,
+            model=self.openai_model,
+        )
+        self.anthropic_client = AnthropicAnalystClient(
+            api_key=anthropic_key if anthropic_key is not None else settings.ANTHROPIC_API_KEY,
+            model=self.anthropic_model,
+        )
         self._client: Optional[Any] = None
 
     @property
@@ -139,11 +167,18 @@ class DeclineAnalystAgent:
         """Check whether the agent has a valid OpenAI API key configured."""
         return self.openai_client.is_configured
 
+    @property
+    def is_anthropic_configured(self) -> bool:
+        """Check whether the agent has a valid Anthropic API key configured."""
+        return self.anthropic_client.is_configured
+
     def set_provider(self, provider: str, model: Optional[str] = None, enable_failover: Optional[bool] = None) -> None:
         """Dynamically update active provider and model across the system."""
         clean_provider = provider.strip().lower()
-        if clean_provider not in ("gemini", "openai", "fallback"):
-            raise ValueError(f"Unsupported provider '{provider}'. Must be 'gemini', 'openai', or 'fallback'.")
+        if clean_provider not in ("gemini", "openai", "anthropic", "fallback"):
+            raise ValueError(
+                f"Unsupported provider '{provider}'. Must be 'gemini', 'openai', 'anthropic', or 'fallback'."
+            )
         self.provider = clean_provider
         if model and model.strip():
             if clean_provider == "gemini":
@@ -151,6 +186,9 @@ class DeclineAnalystAgent:
             elif clean_provider == "openai":
                 self.openai_model = model.strip()
                 self.openai_client.model_name = self.openai_model
+            elif clean_provider == "anthropic":
+                self.anthropic_model = model.strip()
+                self.anthropic_client.model_name = self.anthropic_model
         if enable_failover is not None:
             self.enable_failover = bool(enable_failover)
 
@@ -168,79 +206,100 @@ class DeclineAnalystAgent:
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
-    def get_tools(self) -> List[Any]:
-        """Return the list of tool functions callable by the Gemini agent."""
-        return AVAILABLE_TOOLS
+    def get_tools(self, domain: str = "payments") -> List[Any]:
+        """Return the list of tool functions callable by the Gemini agent for the requested domain."""
+        return TRANSIT_AVAILABLE_TOOLS if (domain or "payments").lower() == "transit" else AVAILABLE_TOOLS
 
     def get_status(self) -> Dict[str, Any]:
         """Return current configuration and tool registration status of the agent."""
         tool_names = [fn.__name__ for fn in self.get_tools()]
         gemini_ready = self.is_configured
         openai_ready = self.is_openai_configured
+        anthropic_ready = self.is_anthropic_configured
 
-        active_model = self.model_name if self.provider == "gemini" else (
-            self.openai_model if self.provider == "openai" else "local-analytical-engine"
-        )
-        provider_display = "Google Gemini" if self.provider == "gemini" else (
-            "OpenAI ChatGPT" if self.provider == "openai" else "Autonomous SQL Engine"
-        )
+        if self.provider == "gemini":
+            active_model = self.model_name
+            provider_display = "Google Gemini"
+        elif self.provider == "openai":
+            active_model = self.openai_model
+            provider_display = "OpenAI ChatGPT"
+        elif self.provider == "anthropic":
+            active_model = self.anthropic_model
+            provider_display = "Claude Opus 5.5 (Anthropic)"
+        else:
+            active_model = "local-analytical-engine"
+            provider_display = "Autonomous SQL Engine"
 
         return {
-            "configured": gemini_ready or openai_ready or (self.provider == "fallback"),
+            "configured": gemini_ready or openai_ready or anthropic_ready or (self.provider == "fallback"),
             "gemini_configured": gemini_ready,
             "openai_configured": openai_ready,
+            "anthropic_configured": anthropic_ready,
             "sdk_available": GENAI_AVAILABLE,
             "active_provider": self.provider,
             "provider": provider_display,
             "model": active_model,
             "gemini_model": self.model_name,
             "openai_model": self.openai_model,
+            "anthropic_model": self.anthropic_model,
             "enable_failover": self.enable_failover,
             "message": "Ready",
             "tools_count": len(tool_names),
             "tools": tool_names
         }
 
-    def execute_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> Dict[str, Any]:
+    def execute_tool(self, tool_name: str, tool_args: Dict[str, Any], domain: str = "payments") -> Dict[str, Any]:
         """Execute a local tool function safely and return structured output."""
-        if tool_name not in TOOL_MAP:
-            return {"error": f"Tool '{tool_name}' is not recognized."}
+        active_map = TRANSIT_TOOL_MAP if (domain or "payments").lower() == "transit" else TOOL_MAP
+        if tool_name not in active_map:
+            return {"error": f"Tool '{tool_name}' is not recognized for domain '{domain}'."}
 
-        fn = TOOL_MAP[tool_name]
+        fn = active_map[tool_name]
         try:
             return fn(**tool_args)
         except Exception as exc:
             logger.exception("Error executing tool %s with args %s", tool_name, tool_args)
             return {"error": f"Tool execution failed: {str(exc)}"}
 
+    def _execute_tool_raising(self, tool_name: str, tool_args: Dict[str, Any], domain: str = "payments") -> Dict[str, Any]:
+        """Execute a local tool function and re-raise exceptions (for Anthropic is_error signaling)."""
+        active_map = TRANSIT_TOOL_MAP if (domain or "payments").lower() == "transit" else TOOL_MAP
+        if tool_name not in active_map:
+            raise ValueError(f"Tool '{tool_name}' is not recognized for domain '{domain}'.")
+        return active_map[tool_name](**tool_args)
+
     def run_investigation(
         self,
         objective: Optional[str] = None,
         max_steps: int = 15,
-        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        domain: str = "payments",
     ) -> Dict[str, Any]:
-        """Execute a structured end-to-end decline investigation using the Gemini agent.
-
-        Args:
-            objective: User or system investigation goal. Defaults to comprehensive decline audit.
-            max_steps: Maximum allowed agent reasoning/tool execution steps (default 15).
-            event_callback: Optional callback to stream live execution events.
-
-        Returns:
-            Structured investigation results including findings, evidence, tool activity, and runtime.
-        """
-        prompt = objective or (
-            "Perform a comprehensive decline investigation on the uploaded transactions dataset. "
-            "Establish the overall approval rate, identify significant dimensional anomalies "
-            "(min 50 transactions), determine root cause codes and latency patterns, classify the causes, "
-            "and draft actionable remediation recommendations using draft_action."
-        )
+        """Execute a structured end-to-end decline investigation for payments or transit."""
+        clean_domain = (domain or "payments").strip().lower()
+        if clean_domain == "transit":
+            default_prompt = (
+                "Perform a comprehensive NCMC transit gate decline investigation on the SMRC dataset. "
+                "Establish the fleet and media-type decline baselines first, decompose NCMC failures across "
+                "gate firmware, vendor, issuer bank, first transit tap, online top-up pending, tap duration, "
+                "and station, identify root causes and owners from decline_codes, and draft actionable "
+                "remediation proposals using draft_action."
+            )
+        else:
+            default_prompt = (
+                "Perform a comprehensive decline investigation on the uploaded transactions dataset. "
+                "Establish the overall approval rate, identify significant dimensional anomalies "
+                "(min 50 transactions), determine root cause codes and latency patterns, classify the causes, "
+                "and draft actionable remediation recommendations using draft_action."
+            )
+        prompt = objective or default_prompt
 
         return self._execute_agent_loop(
             initial_prompt=prompt,
             max_steps=max_steps,
             mode="investigate",
-            event_callback=event_callback
+            event_callback=event_callback,
+            domain=clean_domain,
         )
 
     def run_chat(
@@ -249,27 +308,18 @@ class DeclineAnalystAgent:
         history: Optional[List[Dict[str, str]]] = None,
         session_id: Optional[str] = None,
         max_steps: int = 15,
-        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        domain: str = "payments",
     ) -> Dict[str, Any]:
-        """Execute a conversational query with the Gemini agent on the transaction data.
-
-        Args:
-            message: User query regarding payment declines or metrics.
-            history: Optional multi-turn conversation history for context continuity.
-            session_id: Canonical session ID for zero-PII vault tracking.
-            max_steps: Maximum allowed tool calling steps (default 15).
-            event_callback: Optional callback to stream live execution events.
-
-        Returns:
-            Structured response with agent text, tool activity, and status.
-        """
+        """Execute a conversational query with the agent on payments or transit data."""
         return self._execute_agent_loop(
             initial_prompt=message,
             history=history,
             session_id=session_id,
             max_steps=max_steps,
             mode="chat",
-            event_callback=event_callback
+            event_callback=event_callback,
+            domain=domain,
         )
 
     def _execute_agent_loop(
@@ -279,18 +329,27 @@ class DeclineAnalystAgent:
         session_id: Optional[str] = None,
         max_steps: int = 15,
         mode: str = "investigate",
-        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        domain: str = "payments",
     ) -> Dict[str, Any]:
-        """Internal execution loop using Chat.send_message for Automatic Function Calling (AFC)."""
+        """Internal execution loop supporting Gemini, OpenAI, Anthropic, and deterministic fallback."""
+        clean_domain = (domain or "payments").strip().lower()
+        if clean_domain not in ("payments", "transit"):
+            raise ValueError(f"Unsupported domain '{domain}'. Must be 'payments' or 'transit'.")
+
         start_time = time.time()
         tool_activity: List[Dict[str, Any]] = []
         findings: List[Dict[str, Any]] = []
         step_counter = [0]
 
-        agent_display_name = (
-            f"Gemini 3.8 Flash Analyst ({self.model_name})" if self.provider == "gemini"
-            else (f"OpenAI Analyst ({self.openai_model})" if self.provider == "openai" else "Autonomous SQL Engine")
-        )
+        if self.provider == "gemini":
+            agent_display_name = f"Gemini Analyst ({self.model_name})"
+        elif self.provider == "openai":
+            agent_display_name = f"OpenAI Analyst ({self.openai_model})"
+        elif self.provider == "anthropic":
+            agent_display_name = f"Claude Opus 5.5 (Anthropic) ({self.anthropic_model})"
+        else:
+            agent_display_name = "Autonomous SQL Engine"
 
         def emit(event: Dict[str, Any]):
             if "timestamp" not in event:
@@ -309,21 +368,27 @@ class DeclineAnalystAgent:
                 except Exception as cb_err:
                     logger.debug("Error in event callback: %s", cb_err)
 
-        # 1. Dataset existence guardrail
-        tx_count = get_transaction_count()
-        if tx_count == 0:
-            err_msg = "No transaction dataset loaded. Upload a CSV file to begin."
+        # 1. Dataset existence guardrail by domain
+        if clean_domain == "transit":
+            has_data = get_gate_transaction_count() > 0
+            no_data_msg = "No transit gate dataset loaded. Upload an SMRC .xlsx workbook or call /api/transit/seed."
+        else:
+            has_data = get_transaction_count() > 0
+            no_data_msg = "No transaction dataset loaded. Upload a CSV file to begin."
+
+        if not has_data:
             emit({
                 "type": "error",
                 "stage": "no_data",
-                "action_text": err_msg,
-                "message": err_msg
+                "action_text": no_data_msg,
+                "message": no_data_msg
             })
             return {
+                "domain": clean_domain,
                 "investigation_status": "no_data",
                 "reason_for_stopping": "no_data",
-                "message": err_msg,
-                "response": err_msg,
+                "message": no_data_msg,
+                "response": no_data_msg,
                 "findings": [],
                 "evidence": [],
                 "tool_activity": [],
@@ -430,6 +495,21 @@ class DeclineAnalystAgent:
         stopped_reason = "completed"
         active_engine = self.provider
 
+        active_system_instruction = SYSTEM_INSTRUCTION_TRANSIT if clean_domain == "transit" else SYSTEM_INSTRUCTION
+        active_gemini_tools = self.get_tools(clean_domain)
+        active_openai_tools = to_openai_tools(TRANSIT_TOOL_SPECS) if clean_domain == "transit" else OPENAI_TOOLS
+        active_anthropic_tools = (
+            to_anthropic_tools(TRANSIT_TOOL_SPECS)
+            if clean_domain == "transit"
+            else _normalize_anthropic_tools(OPENAI_TOOLS)
+        )
+
+        def _domain_tool_exec(tool_name: str, tool_args: Dict[str, Any]) -> Dict[str, Any]:
+            return self.execute_tool(tool_name, tool_args, domain=clean_domain)
+
+        def _domain_tool_exec_raising(tool_name: str, tool_args: Dict[str, Any]) -> Dict[str, Any]:
+            return self._execute_tool_raising(tool_name, tool_args, domain=clean_domain)
+
         try:
             # Helper: Run Gemini
             def _run_gemini():
@@ -437,8 +517,8 @@ class DeclineAnalystAgent:
                 if not GENAI_AVAILABLE or client is None:
                     raise RuntimeError("Google GenAI SDK is unavailable or GEMINI_API_KEY is not configured.")
                 config = types.GenerateContentConfig(
-                    tools=self.get_tools(),
-                    system_instruction=SYSTEM_INSTRUCTION,
+                    tools=active_gemini_tools,
+                    system_instruction=active_system_instruction,
                     temperature=0.2,
                 )
                 chat = client.chats.create(model=self.model_name, config=config)
@@ -447,12 +527,11 @@ class DeclineAnalystAgent:
                     "stage": "extracting_data",
                     "step": 1,
                     "max_steps": max_steps,
-                    "action_text": "Initiating tool execution chain across transaction database...",
-                    "message": "Initiating tool execution chain across transaction database..."
+                    "action_text": "Initiating tool execution chain across database...",
+                    "message": "Initiating tool execution chain across database..."
                 })
                 chat_response = chat.send_message(prompt_with_context)
 
-                # 1. Extract text from Gemini response candidates
                 text_out = ""
                 try:
                     text_out = (getattr(chat_response, "text", "") or "").strip()
@@ -470,7 +549,6 @@ class DeclineAnalystAgent:
                     except Exception:
                         pass
 
-                # 2. If Gemini executed tools but stopped before synthesizing text, request a synthesis turn
                 if not text_out or len(text_out.strip()) < 40 or text_out.strip().lower() in ("investigation completed.", "investigation completed"):
                     logger.info("Gemini finished tool chain without full text. Requesting final synthesis turn...")
                     emit({
@@ -483,12 +561,12 @@ class DeclineAnalystAgent:
                     })
                     try:
                         synthesis_prompt = (
-                            "You have completed all tool query executions. Now synthesize a crisp, dense, executive brief for the Payments PM: "
+                            "You have completed all tool query executions. Now synthesize a crisp, dense, executive brief: "
                             "1. Executive Summary: Direct 1-2 sentence answer with the primary finding and anomaly. "
                             "2. Key Evidence & Metrics: Formatted table comparing cohorts against baseline. "
-                            "3. Root Cause Classification: Precise failure mechanism (ISO code, timeout, or business decline). "
-                            "4. Actionable Next Steps: 1-2 prioritized remediation playbooks with expected uplift. "
-                            "Keep it concise, dense with metrics, and avoid repetitive prose."
+                            "3. Root Cause Classification: Precise failure mechanism and owner. "
+                            "4. Actionable Next Steps: Prioritized remediation playbooks. "
+                            "Use only numbers from tool results."
                         )
                         final_turn = chat.send_message(synthesis_prompt)
                         try:
@@ -500,13 +578,13 @@ class DeclineAnalystAgent:
                     except Exception as synth_err:
                         logger.warning("Error in Gemini synthesis turn: %s", synth_err)
 
-                # 3. If text is STILL empty or generic, synthesize directly from gathered tool activity data
                 if not text_out or len(text_out.strip()) < 40 or text_out.strip().lower() in ("investigation completed.", "investigation completed"):
                     logger.info("Synthesizing rich analysis directly from gathered tool execution data (%d tools)...", len(tool_activity))
                     text_out = self._synthesize_analysis_from_tool_data(
                         prompt=prompt_with_context,
                         tool_activity=tool_activity,
-                        findings=findings
+                        findings=findings,
+                        domain=clean_domain,
                     )
 
                 emit({
@@ -533,10 +611,11 @@ class DeclineAnalystAgent:
                     "message": f"Initiating tool execution chain via OpenAI ({self.openai_model})..."
                 })
                 text, act = self.openai_client.execute_reasoning_loop(
-                    system_instruction=SYSTEM_INSTRUCTION,
+                    system_instruction=active_system_instruction,
                     user_prompt=prompt_with_context,
                     history=history,
-                    tool_executor=self.execute_tool,
+                    tool_executor=_domain_tool_exec,
+                    tools=active_openai_tools,
                     max_steps=max_steps,
                     step_counter=step_counter,
                     event_callback=emit,
@@ -548,7 +627,42 @@ class DeclineAnalystAgent:
                     text = self._synthesize_analysis_from_tool_data(
                         prompt=prompt_with_context,
                         tool_activity=tool_activity,
-                        findings=findings
+                        findings=findings,
+                        domain=clean_domain,
+                    )
+                return text
+
+            # Helper: Run Anthropic (Claude Opus 5.5)
+            def _run_anthropic():
+                if not self.anthropic_client.is_configured:
+                    raise ProviderError("ANTHROPIC_API_KEY is not configured.")
+                emit({
+                    "type": "status",
+                    "stage": "extracting_data",
+                    "step": 1,
+                    "max_steps": max_steps,
+                    "action_text": f"Initiating tool execution chain via Claude Opus 5.5 ({self.anthropic_model})...",
+                    "message": f"Initiating tool execution chain via Claude Opus 5.5 ({self.anthropic_model})..."
+                })
+                text, act = self.anthropic_client.execute_reasoning_loop(
+                    system_instruction=active_system_instruction,
+                    user_prompt=prompt_with_context,
+                    history=history,
+                    tool_executor=_domain_tool_exec_raising,
+                    tools=active_anthropic_tools,
+                    max_steps=min(max_steps, 12),
+                    step_counter=step_counter,
+                    event_callback=emit,
+                    findings=findings,
+                )
+                tool_activity.extend(act)
+
+                if not text or len(text.strip()) < 40 or text.strip().lower() in ("investigation completed.", "investigation completed", "analysis complete."):
+                    text = self._synthesize_analysis_from_tool_data(
+                        prompt=prompt_with_context,
+                        tool_activity=tool_activity,
+                        findings=findings,
+                        domain=clean_domain,
                     )
                 return text
 
@@ -562,96 +676,92 @@ class DeclineAnalystAgent:
                     "action_text": "Initiating autonomous analytical investigation chain across SQLite database...",
                     "message": "Initiating autonomous analytical investigation chain across SQLite database..."
                 })
+                if clean_domain == "transit":
+                    return self._execute_transit_fallback(
+                        prompt=prompt_with_context,
+                        vault=vault,
+                        findings=findings,
+                    )
                 return self._execute_analytical_fallback(
                     prompt=prompt_with_context,
                     vault=vault,
                     findings=findings
                 )
 
-            # Execution with Option 1: Primary + Automatic Failover
-            if active_engine == "gemini":
-                try:
-                    final_text = _run_gemini()
-                    stopped_reason = "agent_completed"
-                except Exception as gemini_err:
-                    err_msg = str(gemini_err)
-                    logger.warning("Gemini primary model failed: %s", err_msg)
-                    log_lifecycle_event("ERROR", f"Gemini primary failed: {err_msg}")
-                    if self.enable_failover:
-                        log_lifecycle_event("FAILOVER", "Initiating automatic failover to OpenAI ChatGPT (Option 1)")
-                        emit({
-                            "type": "status",
-                            "stage": "facing_error_retrying",
-                            "step": step_counter[0] or 1,
-                            "max_steps": max_steps,
-                            "action_text": "Primary AI provider experiencing load/timeout. Auto-failing over to OpenAI ChatGPT...",
-                            "message": "Primary AI provider experiencing load/timeout. Auto-failing over to OpenAI ChatGPT..."
-                        })
-                        try:
-                            final_text = _run_openai()
-                            stopped_reason = "failover_openai_completed"
-                        except Exception as openai_err:
-                            logger.warning("OpenAI failover also failed: %s", openai_err)
-                            log_lifecycle_event("FAILOVER", "OpenAI failed; engaging autonomous local SQL engine")
-                            emit({
-                                "type": "status",
-                                "stage": "facing_error_retrying",
-                                "step": step_counter[0] or 1,
-                                "max_steps": max_steps,
-                                "action_text": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine...",
-                                "message": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine..."
-                            })
-                            final_text = _run_fallback()
-                            stopped_reason = "failover_fallback_completed"
-                    else:
-                        raise
+            provider_runners = {
+                "gemini": _run_gemini,
+                "openai": _run_openai,
+                "anthropic": _run_anthropic,
+            }
+            provider_configured = {
+                "gemini": self.is_configured,
+                "openai": self.is_openai_configured,
+                "anthropic": self.is_anthropic_configured,
+            }
+            provider_labels = {
+                "gemini": "Google Gemini",
+                "openai": "OpenAI ChatGPT",
+                "anthropic": "Claude Opus 5.5 (Anthropic)",
+            }
 
-            elif active_engine == "openai":
-                try:
-                    final_text = _run_openai()
-                    stopped_reason = "agent_completed"
-                except Exception as openai_err:
-                    err_msg = str(openai_err)
-                    logger.warning("OpenAI primary model failed: %s", err_msg)
-                    log_lifecycle_event("ERROR", f"OpenAI primary failed: {err_msg}")
-                    if self.enable_failover:
-                        log_lifecycle_event("FAILOVER", "Initiating automatic failover to Gemini")
-                        emit({
-                            "type": "status",
-                            "stage": "facing_error_retrying",
-                            "step": step_counter[0] or 1,
-                            "max_steps": max_steps,
-                            "action_text": "OpenAI experiencing load. Auto-failing over to Google Gemini...",
-                            "message": "OpenAI experiencing load. Auto-failing over to Google Gemini..."
-                        })
-                        try:
-                            final_text = _run_gemini()
-                            stopped_reason = "failover_gemini_completed"
-                        except Exception as gemini_err:
-                            logger.warning("Gemini failover also failed: %s", gemini_err)
-                            log_lifecycle_event("FAILOVER", "Engaging autonomous local SQL engine")
-                            emit({
-                                "type": "status",
-                                "stage": "facing_error_retrying",
-                                "step": step_counter[0] or 1,
-                                "max_steps": max_steps,
-                                "action_text": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine...",
-                                "message": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine..."
-                            })
-                            final_text = _run_fallback()
-                            stopped_reason = "failover_fallback_completed"
-                    else:
-                        raise
-
-            else:  # fallback
+            if active_engine == "fallback":
                 final_text = _run_fallback()
                 stopped_reason = "fallback_completed"
+            else:
+                primary_runner = provider_runners.get(active_engine)
+                if primary_runner is None:
+                    raise ValueError(f"Unsupported active provider: {active_engine}")
+
+                try:
+                    final_text = primary_runner()
+                    stopped_reason = "agent_completed"
+                except Exception as primary_err:
+                    err_msg = str(primary_err)
+                    logger.warning("%s primary model failed: %s", active_engine, err_msg)
+                    log_lifecycle_event("ERROR", f"{active_engine} primary failed: {err_msg}")
+                    if not self.enable_failover:
+                        raise
+
+                    completed_via_failover = False
+                    for cand in ("gemini", "openai", "anthropic"):
+                        if cand == active_engine or not provider_configured.get(cand, False):
+                            continue
+                        log_lifecycle_event("FAILOVER", f"Initiating automatic failover to {provider_labels[cand]}")
+                        emit({
+                            "type": "status",
+                            "stage": "facing_error_retrying",
+                            "step": step_counter[0] or 1,
+                            "max_steps": max_steps,
+                            "action_text": f"Primary AI provider failed/refused. Auto-failing over to {provider_labels[cand]}...",
+                            "message": f"Primary AI provider failed/refused. Auto-failing over to {provider_labels[cand]}...",
+                        })
+                        try:
+                            final_text = provider_runners[cand]()
+                            stopped_reason = f"failover_{cand}_completed"
+                            completed_via_failover = True
+                            break
+                        except Exception as cand_err:
+                            logger.warning("%s failover also failed: %s", cand, cand_err)
+                            log_lifecycle_event("FAILOVER", f"{cand} failover failed: {cand_err}")
+
+                    if not completed_via_failover:
+                        log_lifecycle_event("FAILOVER", "All cloud AI providers unavailable; engaging autonomous local SQL engine")
+                        emit({
+                            "type": "status",
+                            "stage": "facing_error_retrying",
+                            "step": step_counter[0] or 1,
+                            "max_steps": max_steps,
+                            "action_text": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine...",
+                            "message": "Cloud AI APIs unavailable. Engaging autonomous local analytical engine..."
+                        })
+                        final_text = _run_fallback()
+                        stopped_reason = "failover_fallback_completed"
 
         except Exception as exc:
             err_str = str(exc)
             logger.exception("Error during decline agent execution: %s", err_str)
             stopped_reason = "error"
-            final_text = f"An error occurred during payment decline investigation: {err_str}"
+            final_text = f"An error occurred during investigation: {err_str}"
             emit({
                 "type": "tool_error",
                 "stage": "facing_error_retrying",
@@ -673,12 +783,13 @@ class DeclineAnalystAgent:
         log_lifecycle_event(
             "LLM_RESPONSE",
             f"Investigation completed in {elapsed_total}s across {step_counter[0]} tool execution steps (Status: {stopped_reason})",
-            {"runtime_seconds": elapsed_total, "steps": step_counter[0], "status": stopped_reason}
+            {"runtime_seconds": elapsed_total, "steps": step_counter[0], "status": stopped_reason, "domain": clean_domain}
         )
 
         emit({
             "type": "completed",
             "stage": "completed",
+            "domain": clean_domain,
             "action_text": f"Investigation complete in {elapsed_total}s across {step_counter[0]} tool execution steps.",
             "message": f"Investigation complete in {elapsed_total}s across {step_counter[0]} tool execution steps.",
             "response": rehydrated_text,
@@ -691,8 +802,17 @@ class DeclineAnalystAgent:
             "zero_pii_decoupled": True
         })
 
+        completed_statuses = (
+            "agent_completed",
+            "completed",
+            "failover_openai_completed",
+            "failover_gemini_completed",
+            "failover_anthropic_completed",
+            "failover_fallback_completed",
+        )
         return {
-            "investigation_status": "completed" if stopped_reason in ("agent_completed", "completed", "failover_openai_completed", "failover_gemini_completed", "failover_fallback_completed") else stopped_reason,
+            "domain": clean_domain,
+            "investigation_status": "completed" if stopped_reason in completed_statuses else stopped_reason,
             "reason_for_stopping": stopped_reason,
             "response": rehydrated_text,
             "sanitized_response": final_text,
@@ -713,7 +833,8 @@ class DeclineAnalystAgent:
         self,
         prompt: str,
         tool_activity: List[Dict[str, Any]],
-        findings: List[Dict[str, Any]]
+        findings: List[Dict[str, Any]],
+        domain: str = "payments",
     ) -> str:
         """Synthesize a complete, rich Markdown executive brief from executed tool activity
         when the LLM engine finishes tool execution without generating a text response.
@@ -732,13 +853,13 @@ class DeclineAnalystAgent:
             raw = act.get("raw_result")
             if not isinstance(raw, dict):
                 continue
-            if tool_name == "get_baseline" and raw.get("success"):
+            if tool_name in ("get_baseline", "get_transit_baseline") and raw.get("success"):
                 baseline_results.append(raw)
-            elif tool_name == "run_sql" and raw.get("success"):
+            elif tool_name in ("run_sql", "run_transit_sql") and raw.get("success"):
                 sql_results.append(raw)
-            elif tool_name == "lookup_response_code" and "code" in raw:
+            elif tool_name in ("lookup_response_code", "lookup_decline_code") and "code" in raw:
                 codes_looked_up[str(raw.get("code"))] = raw
-            elif tool_name == "draft_action" and "action_id" in raw:
+            elif tool_name == "draft_action" and ("action_id" in raw or "problem" in raw):
                 if raw not in actions_drafted:
                     actions_drafted.append(raw)
 
@@ -1027,6 +1148,145 @@ class DeclineAnalystAgent:
             + "\n".join(table_lines) + "\n\n"
             f"**Key Diagnostic Takeaway:** Group `{groups[0].get('dimension_value') if groups else 'N/A'}` shows significant deviation from baseline. A remediation playbook has been drafted."
         )
+
+    def _execute_transit_fallback(
+        self,
+        prompt: str,
+        vault: Any,
+        findings: List[Dict[str, Any]]
+    ) -> str:
+        """Deterministic transit diagnostic fallback running get_transit_baseline across key dimensions."""
+        card_match = re.search(r"(\{\{CARD_REF_\d+\}\}|\bXXXX[0-9A-Fa-f]{4}\b)", prompt)
+        if card_match:
+            card_res = get_card_status(card_match.group(1))
+            if not card_res.get("success") or card_res.get("tap_count", 0) == 0:
+                return f"No transit gate taps found for card `{card_match.group(1)}`."
+            lines = [f"### Transit Card Tap History (`{card_res['card_ref']}`)\n"]
+            lines.append("| Timestamp | Station | Gate | Firmware | Result | Decline Code |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+            for t in card_res["taps"]:
+                lines.append(
+                    f"| {t['ts']} | {t['station']} | {t['gate_id']} | {t['gate_firmware']} | "
+                    f"**{t['result']}** | `{t['decline_code'] or '-'}` |"
+                )
+            details = card_res.get("latest_decline_details")
+            if details:
+                lines.append(
+                    f"\n**Latest Decline (`{details['code']}`, Owner: {details['owner']}):** "
+                    f"{details['plain_reason_en']} **Fix:** {details['commuter_fix']}"
+                )
+            return "\n".join(lines)
+
+        media_b = get_transit_baseline("decline_rate", "media_type")
+        if not media_b.get("success"):
+            return "Unable to compute transit baseline metrics."
+
+        dim_baselines = {
+            dim: get_transit_baseline("decline_rate", dim)
+            for dim in ("gate_firmware", "issuer_bank", "first_transit_tap", "online_topup_pending", "station")
+        }
+
+        fw_sql = run_transit_sql(
+            "SELECT gate_firmware, COUNT(*) AS taps, "
+            "SUM(CASE WHEN decline_code = 'READ_TIMEOUT' THEN 1 ELSE 0 END) AS timeouts, "
+            "ROUND(100.0 * SUM(CASE WHEN decline_code = 'READ_TIMEOUT' THEN 1 ELSE 0 END) / COUNT(*), 2) AS timeout_pct "
+            "FROM gate_transactions WHERE media_type = 'NCMC' GROUP BY gate_firmware ORDER BY timeout_pct DESC;"
+        )
+        first_tap_sql = run_transit_sql(
+            "SELECT issuer_bank, COUNT(*) AS taps, "
+            "SUM(CASE WHEN decline_code = 'SVC_NOT_CREATED' THEN 1 ELSE 0 END) AS svc_cnt, "
+            "ROUND(100.0 * SUM(CASE WHEN decline_code = 'SVC_NOT_CREATED' THEN 1 ELSE 0 END) / COUNT(*), 2) AS svc_pct "
+            "FROM gate_transactions WHERE media_type = 'NCMC' AND first_transit_tap = 1 GROUP BY issuer_bank ORDER BY svc_pct DESC;"
+        )
+        topup_sql = run_transit_sql(
+            "SELECT online_topup_pending, COUNT(*) AS taps, "
+            "SUM(CASE WHEN decline_code = 'INSUFF_OFFLINE_BAL' THEN 1 ELSE 0 END) AS insuff_cnt, "
+            "ROUND(100.0 * SUM(CASE WHEN decline_code = 'INSUFF_OFFLINE_BAL' THEN 1 ELSE 0 END) / COUNT(*), 2) AS insuff_pct "
+            "FROM gate_transactions WHERE media_type = 'NCMC' GROUP BY online_topup_pending ORDER BY online_topup_pending DESC;"
+        )
+
+        code_meta = {
+            c: lookup_decline_code(c)
+            for c in ("READ_TIMEOUT", "SVC_NOT_CREATED", "INSUFF_OFFLINE_BAL")
+        }
+
+        # Draft governed actions from deterministic cohort metrics
+        if fw_sql.get("success") and fw_sql.get("rows"):
+            top_fw = fw_sql["rows"][0]
+            f1 = draft_action(
+                problem=f"Elevated NCMC READ_TIMEOUT on firmware {top_fw[0]}",
+                evidence=f"Firmware {top_fw[0]} shows {top_fw[3]}% READ_TIMEOUT ({top_fw[2]}/{top_fw[1]} NCMC taps).",
+                likely_cause="Gate reader timeout on legacy Vendor B firmware B-2.1.",
+                cause_category="AFC vendor",
+                responsible_party=code_meta["READ_TIMEOUT"].get("owner", "AFC vendor"),
+                recommended_action=code_meta["READ_TIMEOUT"].get("staff_action", "Upgrade B-2.1 firmware and direct commuters to A-4.0 G1/G2."),
+                suggested_owner="AFC Operations",
+                priority="P0",
+                estimated_approval_rate_uplift="+3.5% NCMC approval (Estimated)",
+            )
+            if f1 not in findings:
+                findings.append(f1)
+
+        if first_tap_sql.get("success") and first_tap_sql.get("rows"):
+            top_bank = first_tap_sql["rows"][0]
+            f2 = draft_action(
+                problem=f"{top_bank[0]} first-tap NCMC failures (SVC_NOT_CREATED)",
+                evidence=f"{top_bank[0]} first_transit_tap=1 has {top_bank[3]}% SVC_NOT_CREATED ({top_bank[2]}/{top_bank[1]} taps).",
+                likely_cause="Offline transit wallet service not created before first metro tap.",
+                cause_category="Issuer bank",
+                responsible_party=code_meta["SVC_NOT_CREATED"].get("owner", "Issuer bank"),
+                recommended_action=code_meta["SVC_NOT_CREATED"].get("staff_action", "Enable transit service at issuance or counter/TOM."),
+                suggested_owner="Issuer Partnerships",
+                priority="P0",
+                estimated_approval_rate_uplift="+5.0% NCMC approval (Estimated)",
+            )
+            if f2 not in findings:
+                findings.append(f2)
+
+        if topup_sql.get("success") and topup_sql.get("rows"):
+            top_tp = topup_sql["rows"][0]
+            f3 = draft_action(
+                problem="Pending online top-up INSUFF_OFFLINE_BAL declines",
+                evidence=f"online_topup_pending={top_tp[0]} shows {top_tp[3]}% INSUFF_OFFLINE_BAL ({top_tp[2]}/{top_tp[1]} NCMC taps).",
+                likely_cause="Online top-up funds not yet written to the NCMC card chip before gate tap.",
+                cause_category="Issuer bank / acquirer",
+                responsible_party=code_meta["INSUFF_OFFLINE_BAL"].get("owner", "Issuer bank / acquirer"),
+                recommended_action=code_meta["INSUFF_OFFLINE_BAL"].get("staff_action", "Direct commuters to balance-update top-up points before gates."),
+                suggested_owner="SMRC Station Ops",
+                priority="P1",
+                estimated_approval_rate_uplift="+6.5% NCMC approval (Estimated)",
+            )
+            if f3 not in findings:
+                findings.append(f3)
+
+        fleet_rate = media_b.get("fleet_decline_rate", 0.0)
+        total_taps = media_b.get("total_taps", 0)
+        ncmc_grp = next((g for g in media_b.get("groups", []) if g["dimension_value"] == "NCMC"), None)
+        ncmc_rate = ncmc_grp["decline_rate"] if ncmc_grp else fleet_rate
+
+        lines = [
+            "### Executive Summary\n",
+            f"Across **{total_taps:,} total gate taps** (fleet decline rate **{fleet_rate}%**), **NCMC** fails at **{ncmc_rate}%**, sharply above QR (App), Token, and SMRC Card.\n",
+            "### Key Evidence & Dimensional Baselines\n",
+            "| Dimension | Cohort | Decline Rate | Tap Count | Diff vs Fleet |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for g in media_b.get("groups", []):
+            diff = g["difference_from_fleet"]
+            lines.append(f"| Media Type | **{g['dimension_value']}** | {g['decline_rate']}% | {g['tap_count']:,} | `{diff:+}%` |")
+
+        for dim_name in ("gate_firmware", "issuer_bank", "first_transit_tap", "online_topup_pending", "station"):
+            b_res = dim_baselines.get(dim_name) or {}
+            top_groups = b_res.get("groups", [])[:2]
+            for g in top_groups:
+                diff = g["difference_from_fleet"]
+                lines.append(f"| {dim_name} | **{g['dimension_value']}** | {g['decline_rate']}% | {g['tap_count']:,} | `{diff:+}%` |")
+
+        lines.append("\n### Root Causes & Owners\n")
+        for f in findings:
+            lines.append(f"- **{f['problem']}** (Owner: `{f['responsible_party']}`): {f['evidence']} Action: {f['recommended_action']}")
+
+        return "\n".join(lines)
 
 
 # Default singleton instance

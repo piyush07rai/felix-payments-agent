@@ -37,8 +37,14 @@ try:
         OPENAI_API_KEY: str = ""
         OPENAI_MODEL: str = "gpt-4o-mini"
 
+        # Anthropic Claude Configuration
+        ANTHROPIC_API_KEY: str = ""
+        ANTHROPIC_MODEL: str = "claude-opus-5-5"
+        ANTHROPIC_EFFORT: str = "medium"
+        ANTHROPIC_TIMEOUT_SECONDS: float = 120.0
+
         # Multi-Model Routing & Resiliency
-        ACTIVE_PROVIDER: str = "gemini"  # "gemini" | "openai" | "fallback"
+        ACTIVE_PROVIDER: str = "gemini"  # "gemini" | "openai" | "anthropic" | "fallback"
         ENABLE_AUTO_FAILOVER: bool = True
         LLM_TIMEOUT_SECONDS: float = 18.0
 
@@ -86,6 +92,10 @@ except ImportError:
 
         OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
         OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+        ANTHROPIC_MODEL: str = os.getenv("ANTHROPIC_MODEL", "claude-opus-5-5")
+        ANTHROPIC_EFFORT: str = os.getenv("ANTHROPIC_EFFORT", "medium")
+        ANTHROPIC_TIMEOUT_SECONDS: float = float(os.getenv("ANTHROPIC_TIMEOUT_SECONDS", "120.0"))
         ACTIVE_PROVIDER: str = os.getenv("ACTIVE_PROVIDER", "gemini")
         ENABLE_AUTO_FAILOVER: bool = os.getenv("ENABLE_AUTO_FAILOVER", "true").lower() in ("true", "1", "yes")
         LLM_TIMEOUT_SECONDS: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "18.0"))

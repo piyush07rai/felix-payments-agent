@@ -1,0 +1,39 @@
+{
+  "dataset_metadata": {
+    "domain": "transit",
+    "source": "SMRC_Case_Study_Dataset.xlsx",
+    "row_count": 5000
+  },
+  "anomalies": [
+    {
+      "id": "TRANSIT_ANOMALY_1",
+      "title": "B-2.1 Firmware NCMC Read Timeout",
+      "dimension": "gate_firmware",
+      "dimension_value": "B-2.1",
+      "cause_category": "AFC vendor",
+      "primary_code": "READ_TIMEOUT",
+      "expected_metrics": "NCMC READ_TIMEOUT ~12.7% (30/236) on B-2.1 firmware vs ~1.4% elsewhere (A-4.0 1.40%, B-2.3 1.24%)",
+      "recommended_action": "Upgrade Vendor B gate firmware from B-2.1 to B-2.3+ and steer commuters to A-4.0 gates G1/G2 where available."
+    },
+    {
+      "id": "TRANSIT_ANOMALY_2",
+      "title": "Godavari Bank First-Tap Wallet Not Created",
+      "dimension": "issuer_bank, first_transit_tap",
+      "dimension_value": "Godavari Bank",
+      "cause_category": "Issuer bank",
+      "primary_code": "SVC_NOT_CREATED",
+      "expected_metrics": "Godavari Bank first-tap NCMC SVC_NOT_CREATED ~82.4% (42/51) vs ~5% for other issuer banks",
+      "recommended_action": "Coordinate with Godavari Bank to pre-enable NCMC transit service during issuance/onboarding and guide commuters to counter/TOM for one-time activation."
+    },
+    {
+      "id": "TRANSIT_ANOMALY_3",
+      "title": "Pending Online Top-Up Offline Balance Decline",
+      "dimension": "online_topup_pending",
+      "dimension_value": "online_topup_pending",
+      "cause_category": "Issuer bank / acquirer",
+      "primary_code": "INSUFF_OFFLINE_BAL",
+      "expected_metrics": "~86.4% (51/59) of NCMC taps with online_topup_pending=1 decline with INSUFF_OFFLINE_BAL (93.2% total decline rate)",
+      "recommended_action": "Install/signpost balance-update top-up points before fare gates and surface pending top-up reassurance messaging in SMRC/bank apps."
+    }
+  ]
+}

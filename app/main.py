@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Query, HTTPException, status
@@ -17,12 +19,14 @@ from app.investigation import investigation_manager
 from app.database import (
     check_database_status,
     get_connection,
+    get_gate_transaction_count,
     get_transaction_count,
     load_csv_data,
     clear_transactions,
     init_database,
     EXPECTED_COLUMNS,
 )
+from app.transit.ingest import load_smrc_workbook
 from app.tools import (
     AVAILABLE_TOOLS,
     get_tool_execution_logs,
@@ -95,6 +99,15 @@ async def on_startup():
             logger.info("Auto-seeded 5,000 demo transactions successfully.")
     except Exception as exc:
         logger.warning(f"Startup auto-seeding bypassed: {exc}")
+
+    try:
+        if get_gate_transaction_count() == 0:
+            transit_xlsx = BASE_DIR / "data" / "raw" / "SMRC_Case_Study_Dataset.xlsx"
+            if transit_xlsx.exists():
+                logger.info("Empty gate_transactions table detected on startup. Auto-seeding SMRC workbook...")
+                load_smrc_workbook(transit_xlsx)
+    except Exception as exc:
+        logger.warning(f"Startup transit auto-seeding bypassed: {exc}")
 
 
 @app.get("/", response_class=FileResponse)
@@ -271,6 +284,96 @@ async def seed_data(
         )
 
 
+def _find_default_transit_workbook() -> Optional[Path]:
+    """Locate the SMRC .xlsx workbook in data/raw/."""
+    raw_dir = BASE_DIR / "data" / "raw"
+    preferred = raw_dir / "SMRC_Case_Study_Dataset.xlsx"
+    if preferred.exists():
+        return preferred
+    if raw_dir.exists():
+        candidates = sorted(raw_dir.glob("*.xlsx"))
+        if candidates:
+            return candidates[0]
+    return None
+
+
+@app.post("/api/transit/upload")
+async def upload_transit_workbook(
+    file: UploadFile = File(...),
+    replace: bool = Query(True, description="Replace existing transit tables before loading")
+):
+    """Upload and ingest an SMRC .xlsx workbook into transit tables."""
+    filename = file.filename or "transit_dataset.xlsx"
+    if not filename.lower().endswith(".xlsx"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"success": False, "message": "Only .xlsx workbooks are supported."}
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"success": False, "message": "Uploaded .xlsx file is empty."}
+        )
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            tmp.write(raw_bytes)
+            tmp_path = tmp.name
+        stats = load_smrc_workbook(tmp_path, replace=replace)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "success": True,
+                "filename": filename,
+                "stats": stats,
+            }
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"success": False, "message": str(exc)}
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"success": False, "message": f"Transit workbook ingestion failed: {str(exc)}"}
+        )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@app.post("/api/transit/seed")
+async def seed_transit_data(
+    replace: bool = Query(True, description="Replace existing transit tables before loading")
+):
+    """Load the SMRC .xlsx workbook from data/raw/ into transit tables."""
+    workbook_path = _find_default_transit_workbook()
+    if workbook_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"success": False, "message": "No .xlsx workbook found in data/raw/."}
+        )
+    try:
+        stats = load_smrc_workbook(workbook_path, replace=replace)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "success": True,
+                "filename": workbook_path.name,
+                "stats": stats,
+            }
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"success": False, "message": f"Transit seeding failed: {str(exc)}"}
+        )
+
+
 
 # ==========================================
 # Block 3: Agent Tools APIs
@@ -314,14 +417,16 @@ class ChatRequest(BaseModel):
     message: Optional[str] = Field(None, description="User prompt or question")
     question: Optional[str] = Field(None, description="Alternative field for user question")
     max_steps: Optional[int] = Field(15, ge=1, le=15, description="Max reasoning/tool steps")
+    domain: str = Field("payments", description="Investigation domain: 'payments' or 'transit'")
 
 
 class InvestigateRequest(BaseModel):
     objective: Optional[str] = Field(None, description="Custom objective for decline investigation")
     max_steps: Optional[int] = Field(15, ge=1, le=15, description="Max reasoning/tool steps")
+    domain: str = Field("payments", description="Investigation domain: 'payments' or 'transit'")
 
 
-async def stream_investigation_events(query: str, mode: str = "chat", max_steps: int = 15):
+async def stream_investigation_events(query: str, mode: str = "chat", max_steps: int = 15, domain: str = "payments"):
     """Asynchronous generator yielding real-time SSE progress events to the browser."""
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
@@ -339,14 +444,16 @@ async def stream_investigation_events(query: str, mode: str = "chat", max_steps:
                     investigation_manager.run_investigation,
                     objective=query,
                     max_steps=max_steps,
-                    event_callback=sync_event_callback
+                    event_callback=sync_event_callback,
+                    domain=domain,
                 )
             else:
                 res = await asyncio.to_thread(
                     investigation_manager.run_chat,
                     message=query,
                     max_steps=max_steps,
-                    event_callback=sync_event_callback
+                    event_callback=sync_event_callback,
+                    domain=domain,
                 )
             loop.call_soon_threadsafe(queue.put_nowait, {"type": "completed_payload", "payload": res})
         except Exception as exc:
@@ -378,15 +485,29 @@ async def chat_with_agent(
     req: ChatRequest,
     stream: bool = Query(True, description="Stream live investigation events via Server-Sent Events")
 ):
-    """Run interactive question against the Gemini Decline Analyst Agent."""
-    if get_transaction_count() == 0:
+    """Run interactive question against the Decline Analyst Agent (payments or transit)."""
+    clean_domain = (req.domain or "payments").strip().lower()
+    if clean_domain not in ("payments", "transit"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported domain. Must be 'payments' or 'transit'."
+        )
+
+    has_data = get_gate_transaction_count() > 0 if clean_domain == "transit" else get_transaction_count() > 0
+    if not has_data:
+        err_msg = (
+            "No transit gate dataset loaded. Upload an SMRC .xlsx workbook or call /api/transit/seed."
+            if clean_domain == "transit"
+            else "No transaction dataset loaded. Upload a CSV file to begin."
+        )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
-                "error": "No transaction dataset loaded. Upload a CSV file to begin.",
-                "message": "No transaction dataset loaded. Upload a CSV file to begin.",
+                "error": err_msg,
+                "message": err_msg,
+                "domain": clean_domain,
                 "investigation_status": "no_data",
-                "response": "No transaction dataset loaded. Upload a CSV file to begin.",
+                "response": err_msg,
                 "tool_activity": [],
                 "disclaimer": "Demo using synthetic data. Recommendations are not executed."
             }
@@ -403,7 +524,7 @@ async def chat_with_agent(
 
     if stream:
         return StreamingResponse(
-            stream_investigation_events(query=user_query.strip(), mode="chat", max_steps=steps),
+            stream_investigation_events(query=user_query.strip(), mode="chat", max_steps=steps, domain=clean_domain),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -412,7 +533,7 @@ async def chat_with_agent(
             }
         )
 
-    result = investigation_manager.run_chat(message=user_query.strip(), max_steps=steps)
+    result = investigation_manager.run_chat(message=user_query.strip(), max_steps=steps, domain=clean_domain)
     return result
 
 
@@ -421,13 +542,27 @@ async def run_investigation(
     req: InvestigateRequest = InvestigateRequest(),
     stream: bool = Query(True, description="Stream live investigation events via Server-Sent Events")
 ):
-    """Run structured decline investigation using the Gemini agent."""
-    if get_transaction_count() == 0:
+    """Run structured decline investigation using the agent (payments or transit)."""
+    clean_domain = (req.domain or "payments").strip().lower()
+    if clean_domain not in ("payments", "transit"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported domain. Must be 'payments' or 'transit'."
+        )
+
+    has_data = get_gate_transaction_count() > 0 if clean_domain == "transit" else get_transaction_count() > 0
+    if not has_data:
+        err_msg = (
+            "No transit gate dataset loaded. Upload an SMRC .xlsx workbook or call /api/transit/seed."
+            if clean_domain == "transit"
+            else "No transaction dataset loaded. Upload a CSV file to begin."
+        )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
-                "error": "No transaction dataset loaded. Upload a CSV file to begin.",
-                "message": "No transaction dataset loaded. Upload a CSV file to begin.",
+                "error": err_msg,
+                "message": err_msg,
+                "domain": clean_domain,
                 "investigation_status": "no_data",
                 "findings": [],
                 "evidence": [],
@@ -438,11 +573,16 @@ async def run_investigation(
         )
 
     steps = req.max_steps or 15
-    obj = req.objective or "Perform comprehensive decline anomaly investigation across networks, issuers, channels, and response codes."
+    default_obj = (
+        "Perform a comprehensive NCMC transit gate decline investigation across media types, gate firmware, issuer banks, first taps, and pending top-ups."
+        if clean_domain == "transit"
+        else "Perform comprehensive decline anomaly investigation across networks, issuers, channels, and response codes."
+    )
+    obj = req.objective or default_obj
 
     if stream:
         return StreamingResponse(
-            stream_investigation_events(query=obj, mode="investigate", max_steps=steps),
+            stream_investigation_events(query=obj, mode="investigate", max_steps=steps, domain=clean_domain),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -451,7 +591,7 @@ async def run_investigation(
             }
         )
 
-    result = investigation_manager.run_investigation(objective=req.objective, max_steps=steps)
+    result = investigation_manager.run_investigation(objective=req.objective, max_steps=steps, domain=clean_domain)
     return result
 
 
@@ -605,13 +745,14 @@ async def get_overview_analytics():
 # ==========================================
 
 class ModelConfigRequest(BaseModel):
-    provider: Optional[str] = Field(None, description="'gemini', 'openai', or 'fallback'")
-    model: Optional[str] = Field(None, description="Model identifier (e.g. gemini-3.5-flash-lite, gpt-4o-mini)")
+    provider: Optional[str] = Field(None, description="'gemini', 'openai', 'anthropic', or 'fallback'")
+    model: Optional[str] = Field(None, description="Model identifier (e.g. gemini-3.5-flash-lite, gpt-4o-mini, claude-opus-5-5)")
     enable_failover: Optional[bool] = Field(None, description="Enable automatic failover across providers")
 
 
 class EvaluateRequest(BaseModel):
     investigation_id: Optional[str] = Field(None, description="Optional ID of specific investigation to evaluate")
+    domain: Optional[str] = Field(None, description="Optional domain ('payments' or 'transit')")
 
 
 @app.get("/api/config/model")
@@ -623,27 +764,40 @@ async def get_agent_model():
         "model": st["model"],
         "gemini_model": analyst_agent.model_name,
         "openai_model": analyst_agent.openai_model,
+        "anthropic_model": analyst_agent.anthropic_model,
         "enable_failover": analyst_agent.enable_failover,
         "gemini_configured": st["gemini_configured"],
         "openai_configured": st["openai_configured"],
+        "anthropic_configured": st["anthropic_configured"],
         "supported_providers": [
             {
                 "id": "gemini",
                 "name": "Google Gemini",
                 "default_model": "gemini-3.5-flash-lite",
-                "models": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-pro"]
+                "models": ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-pro"],
+                "configured": st["gemini_configured"],
             },
             {
                 "id": "openai",
                 "name": "OpenAI ChatGPT",
                 "default_model": "gpt-4o-mini",
-                "models": ["gpt-4o-mini", "gpt-4o", "gpt-4-turbo"]
+                "models": ["gpt-4o-mini", "gpt-4o", "gpt-4-turbo"],
+                "configured": st["openai_configured"],
+            },
+            {
+                "id": "anthropic",
+                "name": "Claude Opus 5.5 (Anthropic)",
+                "default_model": "claude-opus-5-5",
+                "models": ["claude-opus-5-5"],
+                "configured": st["anthropic_configured"],
+                "disabled_hint": None if st["anthropic_configured"] else "Add ANTHROPIC_API_KEY in Render to enable",
             },
             {
                 "id": "fallback",
                 "name": "Autonomous Local SQL Engine (Offline)",
                 "default_model": "local-analytical-engine",
-                "models": ["local-analytical-engine"]
+                "models": ["local-analytical-engine"],
+                "configured": True,
             }
         ]
     }
@@ -662,7 +816,10 @@ async def update_agent_model(req: ModelConfigRequest):
         save_dict["ENABLE_AUTO_FAILOVER"] = req.enable_failover
 
     if req.provider:
-        analyst_agent.set_provider(provider, model=model or None, enable_failover=req.enable_failover)
+        try:
+            analyst_agent.set_provider(provider, model=model or None, enable_failover=req.enable_failover)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         settings.ACTIVE_PROVIDER = provider
         save_dict["ACTIVE_PROVIDER"] = provider
 
@@ -676,6 +833,11 @@ async def update_agent_model(req: ModelConfigRequest):
             analyst_agent.openai_client.model_name = model
             settings.OPENAI_MODEL = model
             save_dict["OPENAI_MODEL"] = model
+        elif provider == "anthropic":
+            analyst_agent.anthropic_model = model
+            analyst_agent.anthropic_client.model_name = model
+            settings.ANTHROPIC_MODEL = model
+            save_dict["ANTHROPIC_MODEL"] = model
 
     if save_dict:
         try:
@@ -683,17 +845,18 @@ async def update_agent_model(req: ModelConfigRequest):
         except Exception:
             pass
 
+    st = analyst_agent.get_status()
     log_lifecycle_event(
         "ADMIN_CONFIG",
-        f"Admin updated active AI model: Provider={provider}, Model={model or analyst_agent.model_name}, Failover={analyst_agent.enable_failover}",
-        {"provider": provider, "model": model, "failover": analyst_agent.enable_failover}
+        f"Admin updated active AI model: Provider={provider}, Model={st['model']}, Failover={analyst_agent.enable_failover}",
+        {"provider": provider, "model": st["model"], "failover": analyst_agent.enable_failover}
     )
 
     return {
         "success": True,
-        "message": f"Active AI routing updated to {provider} ({model or 'default'}).",
+        "message": f"Active AI routing updated to {provider} ({st['model']}).",
         "provider": analyst_agent.provider,
-        "model": analyst_agent.model_name if analyst_agent.provider == "gemini" else analyst_agent.openai_model,
+        "model": st["model"],
         "enable_failover": analyst_agent.enable_failover
     }
 
@@ -752,18 +915,6 @@ async def upload_ground_truth(file: UploadFile = File(...)):
 @app.post("/api/evaluate")
 async def run_evaluation(req: EvaluateRequest = EvaluateRequest()):
     """Evaluate completed agent findings against uploaded ground-truth benchmarks."""
-    # 1. Ground truth availability check
-    if not evaluator.is_ground_truth_available():
-        return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={
-                "evaluation_status": "unavailable",
-                "message": "Evaluation unavailable. Upload the ground-truth file to evaluate the investigation.",
-                "metrics": None
-            }
-        )
-
-    # 2. Retrieve target investigation
     target_inv = None
     if req.investigation_id:
         target_inv = investigation_manager.get_investigation(req.investigation_id)
@@ -772,38 +923,60 @@ async def run_evaluation(req: EvaluateRequest = EvaluateRequest()):
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Investigation with ID '{req.investigation_id}' not found."
             )
-    else:
-        # Grab most recent completed investigation from history
-        if investigation_manager.history:
+    elif investigation_manager.history:
+        if req.domain:
+            wanted = req.domain.strip().lower()
+            matching = [
+                inv for inv in investigation_manager.history.values()
+                if (inv.get("domain") or "payments").lower() == wanted
+            ]
+            if matching:
+                target_inv = matching[-1]
+        if target_inv is None:
             latest_id = list(investigation_manager.history.keys())[-1]
             target_inv = investigation_manager.history[latest_id]
+
+    clean_domain = (req.domain or (target_inv.get("domain") if target_inv else None) or "payments").strip().lower()
+
+    if not evaluator.is_ground_truth_available(domain=clean_domain):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "evaluation_status": "unavailable",
+                "domain": clean_domain,
+                "message": "Evaluation unavailable. Upload the ground-truth file to evaluate the investigation.",
+                "metrics": None
+            }
+        )
 
     if not target_inv:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
                 "evaluation_status": "no_investigation",
+                "domain": clean_domain,
                 "message": "No completed investigation found. Please run an investigation before evaluating.",
                 "metrics": None
             }
         )
 
-    # 3. Perform evaluation
-    eval_result = evaluator.evaluate_investigation(target_inv)
+    eval_result = evaluator.evaluate_investigation(target_inv, domain=clean_domain)
     return eval_result
 
 
 @app.get("/api/evaluation")
-async def get_evaluation_status():
+async def get_evaluation_status(domain: str = Query("payments", description="'payments' or 'transit'")):
     """Return actual evaluation metrics or availability status."""
-    if not evaluator.is_ground_truth_available():
+    clean_domain = (domain or "payments").strip().lower()
+    if not evaluator.is_ground_truth_available(domain=clean_domain):
         return {
             "evaluation_status": "unavailable",
+            "domain": clean_domain,
             "message": "Evaluation unavailable. Upload the ground-truth file to evaluate the investigation.",
             "metrics": None
         }
 
-    return evaluator.get_summary_metrics()
+    return evaluator.get_summary_metrics(domain=clean_domain)
 
 
 # ==========================================

@@ -17,7 +17,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from app.config import settings
 from app.database import (
@@ -229,6 +229,146 @@ def get_tool_execution_logs(limit: int = 50) -> List[Dict[str, Any]]:
 # TOOL 1: run_sql
 # ============================================================================
 
+def _extract_referenced_tables(sql: str) -> List[str]:
+    """Extract physical table names referenced in FROM/JOIN clauses, excluding CTE aliases."""
+    stripped = re.sub(r"'(?:''|[^'])*'", "''", sql)
+    cte_names = {
+        m.group(1).lower()
+        for m in re.finditer(r"(?:\bWITH\s+(?:RECURSIVE\s+)?|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(", stripped, re.IGNORECASE)
+    }
+    tables: List[str] = []
+    for m in re.finditer(r"\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)", stripped, re.IGNORECASE):
+        tbl = m.group(1).lower()
+        if tbl not in cte_names and tbl not in tables:
+            tables.append(tbl)
+    return tables
+
+
+def execute_readonly_sql(
+    query: str,
+    tool_name: str = "run_sql",
+    row_count_fn: Optional[Callable[[], int]] = None,
+    empty_db_error: str = "No transaction dataset loaded. Please upload a CSV file before running queries.",
+    allowed_tables: Optional[Tuple[str, ...]] = None,
+    start_message_prefix: str = "Executing SQL on transactions",
+) -> Dict[str, Any]:
+    """Execute a read-only SQL SELECT query with deny-list checks, timeout, row cap, and Zero-PII sanitization."""
+    start_time = time.time()
+    inputs = {"query": query}
+
+    _emit_tool_event({
+        "type": "tool_start",
+        "agent": "Gemini 3.8 Flash Analyst",
+        "tool": tool_name,
+        "stage": "extracting_data",
+        "inputs": inputs,
+        "message": f"{start_message_prefix}: {str(query).strip()[:140]}..."
+    })
+
+    if not query or not query.strip():
+        err = "Query string cannot be empty."
+        _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, err)
+        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+
+    clean_query = query.strip()
+    vault = get_active_privacy_vault()
+
+    allowed, deny_err = vault.check_deny_list(clean_query)
+    if not allowed:
+        _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, deny_err)
+        return {"success": False, "error": deny_err, "columns": [], "rows": [], "row_count": 0}
+
+    query_without_trailing_semi = re.sub(r";\s*$", "", clean_query)
+    if ";" in query_without_trailing_semi:
+        err = "Multiple SQL statements are not permitted for security reasons."
+        _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, err)
+        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+
+    if not re.match(r"^(SELECT|WITH)\b", clean_query, re.IGNORECASE):
+        err = "Only read-only SELECT queries are allowed. Modification or schema queries are blocked."
+        _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, err)
+        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+
+    for pattern in DISALLOWED_SQL_PATTERNS:
+        if re.search(pattern, clean_query, re.IGNORECASE):
+            disallowed_word = pattern.replace(r"\b", "")
+            err = f"Security block: SQL keyword '{disallowed_word}' is prohibited."
+            _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, err)
+            return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+
+    if allowed_tables is not None:
+        allowed_set = {t.lower() for t in allowed_tables}
+        referenced = _extract_referenced_tables(clean_query)
+        disallowed_tables = [t for t in referenced if t not in allowed_set]
+        if disallowed_tables:
+            err = (
+                f"Security block: Table(s) {disallowed_tables} are not allowed for {tool_name}. "
+                f"Allowed tables: {sorted(allowed_set)}."
+            )
+            _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, err)
+            return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
+
+    count_fn = row_count_fn or get_transaction_count
+    db_path = get_db_path()
+    if not db_path.exists() or count_fn() == 0:
+        _log_tool_execution(tool_name, inputs, "ERROR", 0.0, None, empty_db_error)
+        return {"success": False, "error": empty_db_error, "columns": [], "rows": [], "row_count": 0}
+
+    max_rows = 500
+    timeout_seconds = 5.0
+
+    try:
+        conn = get_connection(read_only=True)
+
+        def progress_check():
+            if time.time() - start_time > timeout_seconds:
+                return 1
+            return 0
+
+        conn.set_progress_handler(progress_check, 1000)
+        executable_query = vault.desanitize_query(clean_query)
+
+        cursor = conn.cursor()
+        cursor.execute(executable_query)
+
+        columns = [desc[0] for desc in cursor.description] if cursor.description else []
+        fetched = cursor.fetchmany(max_rows + 1)
+        truncated = len(fetched) > max_rows
+        raw_rows = [list(r) for r in fetched[:max_rows]]
+        conn.close()
+
+        sanitized_cols, sanitized_rows = vault.sanitize_sql_result(columns, raw_rows)
+        elapsed_ms = (time.time() - start_time) * 1000
+        result = {
+            "success": True,
+            "columns": sanitized_cols,
+            "rows": sanitized_rows,
+            "row_count": len(sanitized_rows),
+            "truncated": truncated,
+            "max_allowed_rows": max_rows,
+            "execution_time_ms": round(elapsed_ms, 2),
+            "zero_pii_sanitized": True
+        }
+        _log_tool_execution(tool_name, inputs, "SUCCESS", elapsed_ms, result)
+        return result
+
+    except sqlite3.OperationalError as op_err:
+        elapsed_ms = (time.time() - start_time) * 1000
+        err_str = str(op_err)
+        if "interrupted" in err_str.lower():
+            err_msg = f"Query timed out after {timeout_seconds}s limit."
+        else:
+            err_msg = f"SQL execution error: {err_str}"
+        _log_tool_execution(tool_name, inputs, "ERROR", elapsed_ms, None, err_msg)
+        return {"success": False, "error": err_msg, "columns": [], "rows": [], "row_count": 0}
+
+    except Exception as exc:
+        elapsed_ms = (time.time() - start_time) * 1000
+        err_msg = f"Unexpected query error: {str(exc)}"
+        _log_tool_execution(tool_name, inputs, "ERROR", elapsed_ms, None, err_msg)
+        return {"success": False, "error": err_msg, "columns": [], "rows": [], "row_count": 0}
+
+
 def run_sql(query: str) -> Dict[str, Any]:
     """Execute a read-only SQL query on the transactions database.
 
@@ -241,131 +381,13 @@ def run_sql(query: str) -> Dict[str, Any]:
     Returns:
         Structured dictionary with columns, rows, row count, execution time, and status.
     """
-    start_time = time.time()
-    inputs = {"query": query}
-
-    _emit_tool_event({
-        "type": "tool_start",
-        "agent": "Gemini 3.8 Flash Analyst",
-        "tool": "run_sql",
-        "stage": "extracting_data",
-        "inputs": inputs,
-        "message": f"Executing SQL on transactions: {str(query).strip()[:140]}..."
-    })
-
-    # 1. Query string sanitization & validation
-    if not query or not query.strip():
-        err = "Query string cannot be empty."
-        _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, err)
-        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
-
-    clean_query = query.strip()
-
-    # Retrieve active Zero-PII privacy vault
-    vault = get_active_privacy_vault()
-
-    # Block columns on the enterprise deny-list (cvv, password, ssn, pin, etc.)
-    allowed, deny_err = vault.check_deny_list(clean_query)
-    if not allowed:
-        _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, deny_err)
-        return {"success": False, "error": deny_err, "columns": [], "rows": [], "row_count": 0}
-
-    # Block multiple statements (semicolon inside or multiple queries)
-    # Strip one optional trailing semicolon
-    query_without_trailing_semi = re.sub(r";\s*$", "", clean_query)
-    if ";" in query_without_trailing_semi:
-        err = "Multiple SQL statements are not permitted for security reasons."
-        _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, err)
-        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
-
-    # Ensure query starts with SELECT or WITH (for CTEs)
-    if not re.match(r"^(SELECT|WITH)\b", clean_query, re.IGNORECASE):
-        err = "Only read-only SELECT queries are allowed. Modification or schema queries are blocked."
-        _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, err)
-        return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
-
-    # Check for disallowed modification keywords
-    for pattern in DISALLOWED_SQL_PATTERNS:
-        if re.search(pattern, clean_query, re.IGNORECASE):
-            disallowed_word = pattern.replace(r"\b", "")
-            err = f"Security block: SQL keyword '{disallowed_word}' is prohibited."
-            _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, err)
-            return {"success": False, "error": err, "columns": [], "rows": [], "row_count": 0}
-
-    # 2. Check if dataset exists
-    db_path = get_db_path()
-    if not db_path.exists() or get_transaction_count() == 0:
-        err = "No transaction dataset loaded. Please upload a CSV file before running queries."
-        _log_tool_execution("run_sql", inputs, "ERROR", 0.0, None, err)
-        return {
-            "success": False,
-            "error": err,
-            "columns": [],
-            "rows": [],
-            "row_count": 0
-        }
-
-    # 3. Execute query with read-only connection and timeout
-    max_rows = 500
-    timeout_seconds = 5.0
-
-    try:
-        conn = get_connection(read_only=True)
-
-        # Set progress handler to enforce query execution timeout
-        def progress_check():
-            if time.time() - start_time > timeout_seconds:
-                return 1  # Interrupts query
-            return 0
-
-        conn.set_progress_handler(progress_check, 1000)
-
-        # Desanitize surrogate tokens back to real enterprise database values
-        executable_query = vault.desanitize_query(clean_query)
-
-        cursor = conn.cursor()
-        cursor.execute(executable_query)
-
-        columns = [desc[0] for desc in cursor.description] if cursor.description else []
-        # Fetch up to 501 rows to detect truncation
-        fetched = cursor.fetchmany(max_rows + 1)
-        truncated = len(fetched) > max_rows
-        raw_rows = [list(r) for r in fetched[:max_rows]]
-
-        conn.close()
-
-        # Sanitize result rows: tokenize identifiers (txn_id) and mask BINs before sending to LLM
-        sanitized_cols, sanitized_rows = vault.sanitize_sql_result(columns, raw_rows)
-
-        elapsed_ms = (time.time() - start_time) * 1000
-        result = {
-            "success": True,
-            "columns": sanitized_cols,
-            "rows": sanitized_rows,
-            "row_count": len(sanitized_rows),
-            "truncated": truncated,
-            "max_allowed_rows": max_rows,
-            "execution_time_ms": round(elapsed_ms, 2),
-            "zero_pii_sanitized": True
-        }
-        _log_tool_execution("run_sql", inputs, "SUCCESS", elapsed_ms, result)
-        return result
-
-    except sqlite3.OperationalError as op_err:
-        elapsed_ms = (time.time() - start_time) * 1000
-        err_str = str(op_err)
-        if "interrupted" in err_str.lower():
-            err_msg = f"Query timed out after {timeout_seconds}s limit."
-        else:
-            err_msg = f"SQL execution error: {err_str}"
-        _log_tool_execution("run_sql", inputs, "ERROR", elapsed_ms, None, err_msg)
-        return {"success": False, "error": err_msg, "columns": [], "rows": [], "row_count": 0}
-
-    except Exception as exc:
-        elapsed_ms = (time.time() - start_time) * 1000
-        err_msg = f"Unexpected query error: {str(exc)}"
-        _log_tool_execution("run_sql", inputs, "ERROR", elapsed_ms, None, err_msg)
-        return {"success": False, "error": err_msg, "columns": [], "rows": [], "row_count": 0}
+    return execute_readonly_sql(
+        query=query,
+        tool_name="run_sql",
+        row_count_fn=get_transaction_count,
+        empty_db_error="No transaction dataset loaded. Please upload a CSV file before running queries.",
+        start_message_prefix="Executing SQL on transactions",
+    )
 
 
 # ============================================================================

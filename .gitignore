@@ -20,6 +20,7 @@ data/*.csv
 data/*.xlsx
 data/*.json
 !data/ground_truth.json
+!data/ground_truth_transit.json
 data/*.db
 data/*.sqlite
 !data/.gitkeep

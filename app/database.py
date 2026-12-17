@@ -211,6 +211,63 @@ def init_database() -> None:
             END;
         """)
 
+        # -------------------------------------------------------------
+        # Felix Transit (NCMC / SMRC) Event Layer Tables
+        # -------------------------------------------------------------
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS gate_transactions (
+                txn_id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                day_of_week TEXT,
+                hour INTEGER,
+                station TEXT,
+                gate_id TEXT,
+                gate_vendor TEXT,
+                gate_firmware TEXT,
+                media_type TEXT,
+                issuer_bank TEXT,
+                card_ref TEXT,
+                first_transit_tap INTEGER,
+                offline_balance_inr REAL,
+                fare_inr REAL,
+                online_topup_pending INTEGER,
+                tap_duration_ms REAL,
+                result TEXT,
+                decline_code TEXT
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gate_tx_media_result ON gate_transactions(media_type, result);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gate_tx_firmware ON gate_transactions(gate_firmware);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gate_tx_issuer ON gate_transactions(issuer_bank);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gate_tx_card_ref ON gate_transactions(card_ref);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gate_tx_station_gate ON gate_transactions(station, gate_id);")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS complaints (
+                complaint_id TEXT PRIMARY KEY,
+                date TEXT,
+                channel TEXT,
+                text TEXT,
+                theme TEXT,
+                owner TEXT,
+                station TEXT,
+                issuer_bank TEXT,
+                routed_at TEXT
+            );
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS decline_codes (
+                code TEXT PRIMARY KEY,
+                owner TEXT,
+                plain_reason_en TEXT,
+                plain_reason_hi TEXT,
+                commuter_fix TEXT,
+                staff_action TEXT,
+                media TEXT
+            );
+        """)
+
 
 
 def get_transaction_count() -> int:
@@ -222,6 +279,21 @@ def get_transaction_count() -> int:
         with get_connection(read_only=True) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM transactions;")
+            result = cursor.fetchone()
+            return int(result[0]) if result else 0
+    except (sqlite3.OperationalError, sqlite3.DatabaseError):
+        return 0
+
+
+def get_gate_transaction_count() -> int:
+    """Return total number of loaded transit gate transactions in SQLite."""
+    db_path = get_db_path()
+    if not db_path.exists():
+        return 0
+    try:
+        with get_connection(read_only=True) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM gate_transactions;")
             result = cursor.fetchone()
             return int(result[0]) if result else 0
     except (sqlite3.OperationalError, sqlite3.DatabaseError):

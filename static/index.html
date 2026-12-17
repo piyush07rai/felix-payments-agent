@@ -31,6 +31,7 @@
           <select id="model-provider-select" style="font-size: 0.76rem; padding: 2px 6px; border: 1px solid var(--border-color); border-radius: 4px; background: #fff; font-weight: 500;">
             <option value="gemini">Google Gemini</option>
             <option value="openai">OpenAI ChatGPT</option>
+            <option value="anthropic" id="anthropic-provider-option">Claude Opus 5.5 (Anthropic)</option>
             <option value="fallback">Autonomous SQL Engine</option>
           </select>
           <span style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary);">Model:</span>
@@ -43,6 +44,7 @@
             <option value="gpt-4o-mini">OpenAI GPT-4o-mini</option>
             <option value="gpt-4o">OpenAI GPT-4o</option>
             <option value="o1-mini">OpenAI o1-mini</option>
+            <option value="claude-opus-5-5">Claude Opus 5.5</option>
             <option value="local-analytical-engine">Local Analytical Engine</option>
           </datalist>
           <button type="button" id="model-set-btn" class="btn btn-xs btn-outline-primary" style="font-size: 0.7rem; padding: 2px 8px; font-weight: 600; cursor: pointer;" title="Apply selected model endpoint across Web, Slack, and Teams">Set</button>
@@ -338,9 +340,15 @@
            2. AI INVESTIGATION SECTION
            ========================================== -->
       <section id="tab-investigation" class="tab-pane" role="tabpanel">
-        <div class="content-header">
-          <h2>AI Decline Investigation & Agent Console</h2>
-          <p class="section-desc">Interactive Gemini investigation copilot. Formulates hypotheses, executes read-only SQL tools, and uncovers root causes.</p>
+        <div class="content-header" style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+          <div>
+            <h2>AI Decline Investigation & Agent Console</h2>
+            <p class="section-desc">Interactive AI investigation copilot. Formulates hypotheses, executes read-only SQL tools, and uncovers root causes.</p>
+          </div>
+          <div class="domain-toggle-group" role="group" aria-label="Investigation Domain" style="display: inline-flex; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; background: #f8fafc;">
+            <button type="button" id="domain-toggle-payments" class="btn btn-sm btn-primary" data-domain="payments" style="border-radius: 0; border: none; padding: 6px 14px; font-weight: 600;">Payments</button>
+            <button type="button" id="domain-toggle-transit" class="btn btn-sm btn-outline-secondary" data-domain="transit" style="border-radius: 0; border: none; padding: 6px 14px; font-weight: 600; background: transparent;">Transit</button>
+          </div>
         </div>
 
         <!-- Missing Data Notice Banner -->
@@ -362,7 +370,7 @@
             <!-- Example Question Chips -->
             <div class="prompt-chips-container">
               <span class="chips-label">Quick Prompts:</span>
-              <div class="prompt-chips">
+              <div class="prompt-chips" id="prompt-chips-list">
                 <button class="chip-btn" data-prompt="Investigate the biggest decline anomalies.">Biggest decline anomalies</button>
                 <button class="chip-btn" data-prompt="Why is response code 91 increasing?">Why is response code 91 increasing?</button>
                 <button class="chip-btn" data-prompt="Find issuer-specific approval issues.">Issuer-specific approval issues</button>

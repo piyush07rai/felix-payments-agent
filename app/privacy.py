@@ -43,6 +43,7 @@ FORBIDDEN_COLUMNS: Set[str] = {
     "access_token",
     "api_key",
     "encryption_key",
+    "card_ref",
 }
 
 # Compiled regex for detecting forbidden columns in SQL strings
@@ -71,6 +72,9 @@ SSN_REGEX = re.compile(
 )
 CARD_CANDIDATE_REGEX = re.compile(
     r"\b(?:\d[ -]*?){13,19}\b"
+)
+CARD_REF_REGEX = re.compile(
+    r"\bXXXX[0-9A-Fa-f]{4}\b"
 )
 
 
@@ -210,6 +214,17 @@ class PrivacyVault:
                 )
                 scrubbed = scrubbed.replace(candidate, tok)
 
+        # 1b. Transit masked card_ref identifiers (e.g. XXXX52D0)
+        for match in CARD_REF_REGEX.finditer(scrubbed):
+            card_ref = match.group(0).strip()
+            tok = self.get_or_create_token(
+                "CARD_REF",
+                card_ref,
+                masked_preview=card_ref,
+                source=source,
+            )
+            scrubbed = scrubbed.replace(card_ref, tok)
+
         # 2. Email Addresses
         for match in EMAIL_REGEX.finditer(scrubbed):
             email = match.group(0).strip()
@@ -282,6 +297,7 @@ class PrivacyVault:
         # Map column indices to special treatment
         txn_indices: List[int] = []
         bin_indices: List[int] = []
+        card_ref_indices: List[int] = []
         email_indices: List[int] = []
         name_indices: List[int] = []
 
@@ -291,6 +307,8 @@ class PrivacyVault:
                 txn_indices.append(idx)
             elif c_lower in ("bin", "card_bin"):
                 bin_indices.append(idx)
+            elif c_lower == "card_ref":
+                card_ref_indices.append(idx)
             elif "email" in c_lower:
                 email_indices.append(idx)
             elif "name" in c_lower or "customer" in c_lower:
@@ -311,6 +329,17 @@ class PrivacyVault:
             for idx in bin_indices:
                 if idx < len(new_row) and new_row[idx] is not None:
                     new_row[idx] = mask_bin(new_row[idx])
+
+            # 2b. Transit card_ref -> Surrogate Token
+            for idx in card_ref_indices:
+                if idx < len(new_row) and new_row[idx] is not None:
+                    raw_val = str(new_row[idx])
+                    new_row[idx] = self.get_or_create_token(
+                        "CARD_REF",
+                        raw_val,
+                        masked_preview=raw_val,
+                        source="db_result_card_ref",
+                    )
 
             # 3. Emails
             for idx in email_indices:
@@ -402,7 +431,8 @@ def get_global_privacy_status() -> Dict[str, Any]:
             "Email Addresses",
             "Phone Numbers",
             "Social Security Numbers (SSN)",
-            "Customer Names & User Identifiers"
+            "Customer Names & User Identifiers",
+            "Transit Card References (card_ref XXXX....)"
         ],
         "total_global_scrub_events": len(GLOBAL_PRIVACY_AUDIT),
         "recent_audit_events": recent_events

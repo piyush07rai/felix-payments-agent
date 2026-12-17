@@ -165,6 +165,7 @@ class OpenAIAnalystClient:
         user_prompt: str,
         history: Optional[List[Dict[str, str]]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
         max_steps: int = 15,
         step_counter: Optional[List[int]] = None,
         event_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -215,13 +216,15 @@ class OpenAIAnalystClient:
         loop_count = 0
         final_text = ""
 
+        active_tools = tools if tools is not None else OPENAI_TOOLS
+
         while loop_count < max_steps:
             loop_count += 1
             start_req_time = time.time()
 
             api_resp = self._call_chat_api(
                 messages=messages,
-                tools=OPENAI_TOOLS,
+                tools=active_tools,
                 timeout=settings.LLM_TIMEOUT_SECONDS
             )
 

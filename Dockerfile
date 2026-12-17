@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 # Prevent Python from writing .pyc files and enable unbuffered logging
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
 
 WORKDIR /app
 
@@ -19,6 +20,7 @@ RUN pip install --no-cache-dir --root-user-action=ignore -r requirements.txt
 COPY app/ ./app/
 COPY static/ ./static/
 COPY scripts/ ./scripts/
+COPY tests/ ./tests/
 COPY data/ ./data/
 COPY logs/ ./logs/
 COPY slack_manifest.json .

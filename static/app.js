@@ -108,6 +108,18 @@ function initModelVersioning() {
   fetch("/api/config/model")
     .then(r => r.json())
     .then(d => {
+      const anthropicOption = document.getElementById("anthropic-provider-option");
+      if (anthropicOption) {
+        if (d.anthropic_configured) {
+          anthropicOption.disabled = false;
+          anthropicOption.textContent = "Claude Opus 5.5 (Anthropic)";
+          anthropicOption.title = "";
+        } else {
+          anthropicOption.disabled = true;
+          anthropicOption.textContent = "Claude Opus 5.5 (Add ANTHROPIC_API_KEY in Render to enable)";
+          anthropicOption.title = "Add ANTHROPIC_API_KEY in Render to enable";
+        }
+      }
       if (providerSelect && d.provider) {
         providerSelect.value = d.provider;
       }
@@ -126,13 +138,15 @@ function initModelVersioning() {
     providerSelect.addEventListener("change", () => {
       const p = providerSelect.value;
       if (p === "gemini") {
-        if (!modelInput.value || modelInput.value.includes("gpt") || modelInput.value.includes("local")) {
+        if (!modelInput.value || modelInput.value.includes("gpt") || modelInput.value.includes("claude") || modelInput.value.includes("local")) {
           modelInput.value = "gemini-3.5-flash-lite";
         }
       } else if (p === "openai") {
-        if (!modelInput.value || modelInput.value.includes("gemini") || modelInput.value.includes("local")) {
+        if (!modelInput.value || modelInput.value.includes("gemini") || modelInput.value.includes("claude") || modelInput.value.includes("local")) {
           modelInput.value = "gpt-4o-mini";
         }
+      } else if (p === "anthropic") {
+        modelInput.value = "claude-opus-5-5";
       } else if (p === "fallback") {
         modelInput.value = "local-analytical-engine";
       }
@@ -893,8 +907,56 @@ function initChatInterface() {
   const chatInput = document.getElementById("chat-input");
   const chatSubmitBtn = document.getElementById("chat-submit-btn");
   const chatStream = document.getElementById("chat-stream");
-  const chips = document.querySelectorAll(".chip-btn");
+  const promptChipsList = document.getElementById("prompt-chips-list");
   const autonomousBtn = document.getElementById("run-autonomous-btn");
+  const paymentsToggleBtn = document.getElementById("domain-toggle-payments");
+  const transitToggleBtn = document.getElementById("domain-toggle-transit");
+
+  let activeDomain = "payments";
+  const DOMAIN_PROMPTS = {
+    payments: [
+      { label: "Biggest decline anomalies", prompt: "Investigate the biggest decline anomalies." },
+      { label: "Why is response code 91 increasing?", prompt: "Why is response code 91 increasing?" },
+      { label: "Issuer-specific approval issues", prompt: "Find issuer-specific approval issues." },
+      { label: "Investigate 3DS timeouts", prompt: "Investigate 3DS timeouts." },
+      { label: "RuPay electronics declines", prompt: "Investigate high-value RuPay electronics declines." },
+      { label: "Recommend approval actions", prompt: "Recommend actions to improve approval rates." }
+    ],
+    transit: [
+      { label: "Why are NCMC taps failing?", prompt: "Why are NCMC taps failing?" },
+      { label: "Abnormal gate/firmware timeouts", prompt: "Which gates or firmware have abnormal timeouts?" },
+      { label: "Banks failing on first use", prompt: "Which banks' cards fail on first use?" }
+    ]
+  };
+
+  function setActiveDomain(domain) {
+    activeDomain = domain === "transit" ? "transit" : "payments";
+    if (paymentsToggleBtn && transitToggleBtn) {
+      const isTransit = activeDomain === "transit";
+      paymentsToggleBtn.className = isTransit ? "btn btn-sm btn-outline-secondary" : "btn btn-sm btn-primary";
+      paymentsToggleBtn.style.background = isTransit ? "transparent" : "";
+      transitToggleBtn.className = isTransit ? "btn btn-sm btn-primary" : "btn btn-sm btn-outline-secondary";
+      transitToggleBtn.style.background = isTransit ? "" : "transparent";
+    }
+    if (promptChipsList) {
+      const items = DOMAIN_PROMPTS[activeDomain] || DOMAIN_PROMPTS.payments;
+      promptChipsList.innerHTML = items
+        .map(item => `<button class="chip-btn" data-prompt="${item.prompt.replace(/"/g, "&quot;")}">${item.label}</button>`)
+        .join("");
+    }
+    if (chatInput) {
+      chatInput.placeholder = activeDomain === "transit"
+        ? "Ask about NCMC gate failures, firmware timeouts, issuer first-tap drops, or card refs..."
+        : "Ask about authorization drops, decline codes, or issuer issues...";
+    }
+  }
+
+  if (paymentsToggleBtn) {
+    paymentsToggleBtn.addEventListener("click", () => setActiveDomain("payments"));
+  }
+  if (transitToggleBtn) {
+    transitToggleBtn.addEventListener("click", () => setActiveDomain("transit"));
+  }
 
   let activeProgressBubble = null;
 
@@ -946,15 +1008,17 @@ function initChatInterface() {
     }
   }
 
-  chips.forEach((chip) => {
-    chip.addEventListener("click", () => {
+  if (promptChipsList) {
+    promptChipsList.addEventListener("click", (e) => {
+      const chip = e.target.closest(".chip-btn");
+      if (!chip) return;
       const promptText = chip.getAttribute("data-prompt");
-      if (chatInput) {
+      if (chatInput && promptText) {
         chatInput.value = promptText;
         chatInput.focus();
       }
     });
-  });
+  }
 
   if (chatForm) {
     chatForm.addEventListener("submit", async (e) => {
@@ -985,7 +1049,7 @@ function initChatInterface() {
 
       await consumeEventStream(
         "/api/chat?stream=true",
-        { message: query, max_steps: 15 },
+        { message: query, max_steps: 15, domain: activeDomain },
         {
           onEvent: (ev) => {
             updateLiveBanner(ev);
@@ -1024,12 +1088,15 @@ function initChatInterface() {
 
   if (autonomousBtn) {
     autonomousBtn.addEventListener("click", async () => {
-      const promptText = "Perform full decline anomaly investigation across networks, issuers, channels, and response codes.";
-      appendChatMessage("user", "⚡ Launched Full Autonomous Decline Audit");
+      const isTransit = activeDomain === "transit";
+      const promptText = isTransit
+        ? "Perform a comprehensive NCMC transit gate decline investigation across media types, gate firmware, issuer banks, first taps, and pending top-ups."
+        : "Perform full decline anomaly investigation across networks, issuers, channels, and response codes.";
+      appendChatMessage("user", isTransit ? "⚡ Launched Full Autonomous Transit Audit" : "⚡ Launched Full Autonomous Decline Audit");
       setChatLoading(true);
 
       updateLiveBanner({
-        agent_name: "Felix Decline Analyst",
+        agent_name: isTransit ? "Felix Transit Analyst" : "Felix Decline Analyst",
         step: 1,
         max_steps: 15,
         status: "thinking",
@@ -1045,7 +1112,7 @@ function initChatInterface() {
 
       await consumeEventStream(
         "/api/investigate?stream=true",
-        { objective: promptText, max_steps: 15 },
+        { objective: promptText, max_steps: 15, domain: activeDomain },
         {
           onEvent: (ev) => {
             updateLiveBanner(ev);
