@@ -10,7 +10,9 @@
 
 ---
 
-## 🚇 Transit Use Case: SMRC Metro NCMC Adoption & Gate Reliability
+## 🚇 Transit Use Case: SMRC Metro NCMC Adoption & Gate Reliability — [🌐 Open Live Web App](https://felix-payments-agent.onrender.com/)
+
+> **Live Demo:** [https://felix-payments-agent.onrender.com/](https://felix-payments-agent.onrender.com/)
 
 Sagar Metro Rail Corporation (SMRC) wants to grow **NCMC (RuPay transit card)** share from **12.28% (baseline) → 15% → 30%** of successful metro rides and pass the **95% NCMC gate success rate** threshold before launching a full commuter campaign.
 
