@@ -118,6 +118,18 @@ function initNavigation() {
       if (investTab) investTab.click();
     });
   }
+
+  // "All Pages & Who Uses Them" quick-jump buttons on Overview
+  document.querySelectorAll(".overview-jump-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-jump-tab");
+      const targetNav = target ? document.querySelector(`.nav-tab[data-tab="${target}"]`) : null;
+      if (targetNav) {
+        targetNav.click();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+  });
 }
 
 /**

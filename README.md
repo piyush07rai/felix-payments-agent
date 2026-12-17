@@ -78,24 +78,6 @@ When you upload an `.xlsx` workbook (`POST /api/transit/upload`) or click **Relo
 
 ---
 
-## 🚇 All Pages & Who Uses Them
-
-| Page | Who It Is For | What You Can Do |
-| :--- | :--- | :--- |
-| **Overview** | Metro Ops & Leadership | View the 5 transit KPIs, data-cleaning summary, 6 diagnostic charts, upload `.xlsx` workbooks, and check Slack/Teams status. |
-| **AI Investigation** | Ops Analysts & Engineers | Ask plain-English questions (e.g., *"Why are NCMC taps failing?"*) or run a full autonomous audit with live SQL tool logs. |
-| **Findings** | Ops Leads & Admins | Review AI investigation findings and approve or reject governance proposals (`execution_locked = true`). |
-| **Ops** | SMRC Metro Ops & AFC Engineers | Inspect per-gate health (red-shaded above 2x fleet decline rate), firmware latency (`median` & `p10`), hourly peak vs off-peak trend, automated `>= 3x` anomaly alerts, and draft vendor defect tickets. |
-| **Station** | Station Counter & Gate Staff | Enter the last 4 characters of a commuter's card (`diagnose_card`) to see a plain-language verdict, English & Hindi commuter scripts, escalation SLA contacts, and approval-locked counter actions. |
-| **Assistant** | Metro Commuters | Mobile-style chat in English, Hindi, or Hinglish using only 3 safe tools (`get_card_status`, `lookup_decline_code`, `raise_case` — no SQL tools exposed). |
-| **Banks** | Issuer Bank Partners & SMRC Ops | View an own-cards-only NCMC scorecard vs all-bank averages, a tokenized decline feed, and single-click AI/keyword routing across all 90 commuter complaints. |
-| **MD scorecard** | Managing Director & Board | View or print the standalone A4 weekly scorecard (`/transit/scorecard` & `/api/transit/scorecard`) tracking NCMC share (`12.3%` baseline → `15%` → `30%`), `GO`/`HOLD` `95%` campaign gate, top 3 failure modes, complaints, and open proposals. |
-| **Zero-PII Shield** | Security & Compliance | Test live PII scrubbing/rehydration and inspect the SQL deny-list and privacy audit trail. |
-| **Evaluation** | Product & Engineering | Benchmark AI investigation findings against isolated ground-truth files (`data/ground_truth_transit.json`). |
-| **Enterprise Integrations** | IT & Platform Admins | Configure and audit Slack (`/api/slack/events`), Microsoft Teams (`/api/teams/messages`), and Common API (`/api/integration/message`) connections. |
-
----
-
 ## 🤖 Switching AI Models & Automatic Failover
 
 Use the **Provider** and **Model** selector in the header (or `POST /api/config/model`) to switch models at any time:
