@@ -52,11 +52,11 @@ flowchart LR
 
 ---
 
-## 📊 Overview Dashboard (Transit Metrics & 6 Graphs)
+## 📊 Overview Dashboard (Transit Metrics & Charts)
 
-The **Overview** page shows live transit health KPIs, a data-cleaning summary banner, an `.xlsx` workbook uploader, and **6 interactive Chart.js graphs** computed from `gate_transactions`:
+The **Overview** page shows live transit health KPIs, a data-cleaning summary banner, an `.xlsx` workbook uploader, and **7 interactive Chart.js graphs + keyword breakdown table** computed from `gate_transactions` and `complaints`:
 
-| # | Chart on Overview Page | What It Shows |
+| # | Chart / Table on Overview Page | What It Shows |
 | :--- | :--- | :--- |
 | **1** | **Decline Rate by Media Type** | Compares `NCMC`, `QR (App)`, `SMRC Card`, and `Token` decline rates side by side. |
 | **2** | **Declines by Code (Count)** | Ranks all decline codes (`INSUFF_OFFLINE_BAL`, `QR_EXPIRED`, `SVC_NOT_CREATED`, `READ_TIMEOUT`, `SMRC_LOW_BAL`, `TOKEN_INVALID`, `CARD_BLOCKED`) by volume. |
@@ -64,6 +64,7 @@ The **Overview** page shows live transit health KPIs, a data-cleaning summary ba
 | **4** | **NCMC `READ_TIMEOUT` Rate by Gate Firmware** | Compares NCMC reader timeout rates across gate firmware versions (`B-2.1`, `A-4.0`, `B-2.3`). |
 | **5** | **`INSUFF_OFFLINE_BAL` Rate: Top-Up Pending × Balance** | Crosses pending online top-ups (`Yes` / `No`) against chip balance (`Balance < Fare` vs `Balance >= Fare`). |
 | **6** | **Decline Rate by Hour (All Media vs NCMC)** | Compares hourly decline rates across the day (`06:00`–`23:00`) for all media vs NCMC taps. |
+| **7** | **Complaint Types by Keyword Count (Graph + Table)** | Groups commuter complaints by English/Hinglish keyword rules, showing counts, % share, owner, and top matched keywords. |
 
 ### Data Cleaning Rules (`app/transit/ingest.py`)
 

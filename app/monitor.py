@@ -4,12 +4,14 @@ All metrics, quantiles, rates, and anomaly flags are computed deterministically 
 No LLM is invoked in this module.
 """
 
+from collections import Counter
 import json
 import re
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.database import get_connection, get_db_path, get_gate_transaction_count, get_metadata
+from app.complaint_keywords import THEME_LABELS, THEME_OWNER_MAP, match_complaint_keywords
 
 ANOMALY_COHORT_DIMENSIONS: Tuple[str, ...] = (
     "gate_id",
@@ -845,7 +847,34 @@ def overview_transit_analytics() -> Dict[str, Any]:
             FROM gate_transactions;
             """
         ).fetchone()
-        complaints_count = int(conn.execute("SELECT COUNT(*) FROM complaints;").fetchone()[0] or 0)
+        complaints_rows = conn.execute("SELECT text FROM complaints;").fetchall()
+        complaints_count = len(complaints_rows)
+
+        theme_counts: Counter = Counter()
+        kw_hits_by_theme: Dict[str, Counter] = {}
+        for cr in complaints_rows:
+            matched_theme, matched_kws = match_complaint_keywords(str(cr["text"] or ""))
+            theme_counts[matched_theme] += 1
+            bucket = kw_hits_by_theme.setdefault(matched_theme, Counter())
+            for kw in matched_kws:
+                bucket[kw] += 1
+
+        complaints_by_keyword: List[Dict[str, Any]] = []
+        for theme, cnt in sorted(theme_counts.items(), key=lambda x: (-x[1], x[0])):
+            kw_counter = kw_hits_by_theme.get(theme, Counter())
+            top_kws = [
+                {"keyword": kw, "count": k_cnt}
+                for kw, k_cnt in kw_counter.most_common(5)
+            ]
+            complaints_by_keyword.append({
+                "theme": theme,
+                "label": THEME_LABELS.get(theme, theme),
+                "owner": THEME_OWNER_MAP.get(theme, "SMRC customer care"),
+                "count": int(cnt),
+                "share_pct": round(100.0 * int(cnt) / complaints_count, 2) if complaints_count else 0.0,
+                "total_keyword_hits": int(sum(kw_counter.values())),
+                "top_keywords": top_kws,
+            })
 
     cleaning_stats = None
     raw_meta = get_metadata("transit_cleaning_stats")
@@ -894,5 +923,6 @@ def overview_transit_analytics() -> Dict[str, Any]:
                 "series": series,
             },
             "hourly_decline_all_vs_ncmc": hourly_decline_all_vs_ncmc,
+            "complaints_by_keyword": complaints_by_keyword,
         },
     }

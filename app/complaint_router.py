@@ -12,20 +12,13 @@ from app.agent import GENAI_AVAILABLE, analyst_agent, types
 from app.anthropic_client import _extract_text_from_blocks
 from app.config import settings
 from app.database import get_connection, init_database
+from app.complaint_keywords import (
+    ALLOWED_THEMES,
+    THEME_OWNER_MAP,
+    keyword_classify_text,
+)
 
 logger = logging.getLogger("app.complaint_router")
-
-THEME_OWNER_MAP: Dict[str, str] = {
-    "top_up_not_reflected": "Issuer bank",
-    "first_use_not_activated": "Issuer bank",
-    "card_not_read": "AFC vendor",
-    "refund_or_double_deduction": "SMRC finance",
-    "staff_awareness": "SMRC station ops",
-    "qr_or_token": "SMRC app",
-    "other": "SMRC customer care",
-}
-
-ALLOWED_THEMES = tuple(THEME_OWNER_MAP.keys())
 
 CANONICAL_STATIONS = (
     "Airport Road",
@@ -133,61 +126,6 @@ def _extract_bank(text: str) -> Optional[str]:
         if bank.lower() in low or re.search(rf"\b{re.escape(short)}\b", low):
             return bank
     return None
-
-
-def keyword_classify_text(text: str) -> str:
-    """Deterministic English + Hinglish keyword classifier for commuter complaints."""
-    low = (text or "").lower()
-
-    # 1. QR or token / app ticket issues (including QR generation crashes)
-    if any(k in low for k in (
-        "qr", "app login otp", "otp takes too long", "token",
-    )):
-        return "qr_or_token"
-
-    # 2. Refund / double deduction
-    if any(k in low for k in (
-        "refund", "deducted twice", "two deductions", "charged maximum fare",
-        "balance still reduced", "amount deducted but gate did not open",
-    )):
-        return "refund_or_double_deduction"
-
-    # 3. Staff awareness / signage / customer care / helpline gaps
-    if any(k in low for k in (
-        "nobody knew", "no clue", "no idea", "help desk", "security guard",
-        "helpline", "no signage", "where is this written", "nobody told me",
-        "customer care room, which was closed",
-    )):
-        return "staff_awareness"
-
-    # 4. Top-up not reflected
-    if any(k in low for k in (
-        "recharge", "topped up", "top-up", "top up", "added rs",
-        "weekend top-up", "online top-up", "loaded money online",
-        "balance in bank app", "paisa kat gaya", "shown as pending",
-        "insufficient balance", "insufficient funds", "low balance bol raha",
-        "old balance",
-    )):
-        return "top_up_not_reflected"
-
-    # 5. First use / wallet not activated
-    if any(k in low for k in (
-        "brand new", "never used", "naya card", "pehli baar",
-        "first day", "very first try", "on day one", "received card last week",
-        "separate registration", "activate the metro wallet", "service not available",
-        "first time at", "counter to 'activate'",
-    )):
-        return "first_use_not_activated"
-
-    # 6. Card reader / gate read slowness or failure
-    if any(k in low for k in (
-        "hardly read", "read error", "hold the card still", "tap 5 times",
-        "3-4 taps", "tap karo", "very slow", "keep beeping error",
-        "reject my card randomly", "readers",
-    )):
-        return "card_not_read"
-
-    return "other"
 
 
 def _normalize_row(item: Dict[str, Any], original_text: str) -> Dict[str, Any]:

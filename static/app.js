@@ -10,6 +10,7 @@ let chartFirstTapSvcBank = null;
 let chartFirmwareTimeout = null;
 let chartInsuffTopupBal = null;
 let chartHourlyAllVsNcmc = null;
+let chartComplaintsByKeyword = null;
 let chartOpsFirmware = null;
 let chartOpsTrend = null;
 let chartBankCodes = null;
@@ -389,6 +390,8 @@ async function fetchDataStatusAndAnalytics() {
   const dateRangeBadge = document.getElementById("overview-date-range-badge");
   const metricsGrid = document.getElementById("overview-metrics-grid");
   const chartsGrid = document.getElementById("overview-charts-grid");
+  const complaintsSection = document.getElementById("overview-complaints-section");
+  const complaintsTotalBadge = document.getElementById("overview-complaints-total-badge");
   const investWarning = document.getElementById("investigation-no-data-banner");
   const chatInput = document.getElementById("chat-input");
   const chatSubmitBtn = document.getElementById("chat-submit-btn");
@@ -410,6 +413,13 @@ async function fetchDataStatusAndAnalytics() {
       if (noDataNotice) noDataNotice.style.display = "none";
       if (metricsGrid) metricsGrid.style.display = "grid";
       if (chartsGrid) chartsGrid.style.display = "grid";
+      if (complaintsSection) {
+        const hasComplaints = data.charts && Array.isArray(data.charts.complaints_by_keyword) && data.charts.complaints_by_keyword.length > 0;
+        complaintsSection.style.display = hasComplaints ? "grid" : "none";
+      }
+      if (complaintsTotalBadge && data.metrics && data.metrics.complaints_count !== undefined) {
+        complaintsTotalBadge.textContent = `${data.metrics.complaints_count} Complaints`;
+      }
       if (investWarning) investWarning.style.display = "none";
 
       // Unlock investigation inputs
@@ -468,6 +478,7 @@ async function fetchDataStatusAndAnalytics() {
       if (cleaningBanner) cleaningBanner.style.display = "none";
       if (metricsGrid) metricsGrid.style.display = "none";
       if (chartsGrid) chartsGrid.style.display = "none";
+      if (complaintsSection) complaintsSection.style.display = "none";
       if (investWarning) investWarning.style.display = "flex";
 
       // Lock investigation inputs
@@ -904,6 +915,73 @@ function renderCharts(chartsData) {
       },
     });
   }
+
+  // 7. Complaint Types by Keyword Count (Chart + Table)
+  const compRows = chartsData.complaints_by_keyword || [];
+  const compCtx = document.getElementById("chart-complaints-by-keyword");
+  if (compCtx && compRows.length) {
+    if (chartComplaintsByKeyword) chartComplaintsByKeyword.destroy();
+    const palette = ["#2563eb", "#0ea5e9", "#f59e0b", "#dc2626", "#7c3aed", "#10b981", "#64748b"];
+    chartComplaintsByKeyword = new Chart(compCtx, {
+      type: "bar",
+      data: {
+        labels: compRows.map((d) => d.label || d.theme),
+        datasets: [{
+          label: "Complaints",
+          data: compRows.map((d) => d.count),
+          backgroundColor: compRows.map((_, i) => palette[i % palette.length]),
+          borderRadius: 5,
+        }],
+      },
+      options: {
+        indexAxis: "y",
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const row = compRows[ctx.dataIndex];
+                const topKws = (row.top_keywords || []).slice(0, 3).map((k) => `${k.keyword} (${k.count})`).join(", ");
+                return `${row.count} complaints (${row.share_pct}%)${topKws ? ` · Keywords: ${topKws}` : ""}`;
+              },
+            },
+          },
+        },
+        scales: {
+          x: { beginAtZero: true, ticks: { precision: 0 } },
+        },
+      },
+    });
+  }
+
+  const compTbody = document.getElementById("overview-complaints-keyword-tbody");
+  if (compTbody) {
+    if (!compRows.length) {
+      compTbody.innerHTML = '<tr><td colspan="5" style="padding: 14px; text-align: center; color: var(--text-muted);">No commuter complaints loaded.</td></tr>';
+    } else {
+      compTbody.innerHTML = compRows.map((row) => {
+        const kwBadges = (row.top_keywords || []).length
+          ? row.top_keywords
+              .map((k) => `<span style="display:inline-block;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:4px;padding:1px 6px;margin:1px 3px 1px 0;font-size:0.74rem;"><code>${escapeHtml(k.keyword)}</code> (${k.count})</span>`)
+              .join("")
+          : '<span style="color: var(--text-muted); font-size: 0.76rem;">No rule keywords matched</span>';
+        return `
+          <tr style="border-bottom: 1px solid var(--border-color);">
+            <td style="padding: 8px;">
+              <div style="font-weight: 600; color: var(--text-primary);">${escapeHtml(row.label || row.theme)}</div>
+              <div style="font-size: 0.72rem; color: var(--text-muted);"><code>${escapeHtml(row.theme)}</code></div>
+            </td>
+            <td style="padding: 8px;">${escapeHtml(row.owner)}</td>
+            <td style="padding: 8px; font-weight: 700;">${row.count}</td>
+            <td style="padding: 8px;">${row.share_pct}%</td>
+            <td style="padding: 8px;">${kwBadges}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+  }
 }
 
 function destroyCharts() {
@@ -913,6 +991,7 @@ function destroyCharts() {
   if (chartFirmwareTimeout) { chartFirmwareTimeout.destroy(); chartFirmwareTimeout = null; }
   if (chartInsuffTopupBal) { chartInsuffTopupBal.destroy(); chartInsuffTopupBal = null; }
   if (chartHourlyAllVsNcmc) { chartHourlyAllVsNcmc.destroy(); chartHourlyAllVsNcmc = null; }
+  if (chartComplaintsByKeyword) { chartComplaintsByKeyword.destroy(); chartComplaintsByKeyword = null; }
 }
 
 function resizeCharts() {
@@ -922,6 +1001,7 @@ function resizeCharts() {
   if (chartFirmwareTimeout) chartFirmwareTimeout.resize();
   if (chartInsuffTopupBal) chartInsuffTopupBal.resize();
   if (chartHourlyAllVsNcmc) chartHourlyAllVsNcmc.resize();
+  if (chartComplaintsByKeyword) chartComplaintsByKeyword.resize();
 }
 
 /**
