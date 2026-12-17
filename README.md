@@ -52,32 +52,6 @@ flowchart LR
 
 ---
 
-## 📊 Overview Dashboard (Transit Metrics & Charts)
-
-The **Overview** page shows live transit health KPIs, a data-cleaning summary banner, an `.xlsx` workbook uploader, and **7 interactive Chart.js graphs + keyword breakdown table** computed from `gate_transactions` and `complaints`:
-
-| # | Chart / Table on Overview Page | What It Shows |
-| :--- | :--- | :--- |
-| **1** | **Decline Rate by Media Type** | Compares `NCMC`, `QR (App)`, `SMRC Card`, and `Token` decline rates side by side. |
-| **2** | **Declines by Code (Count)** | Ranks all decline codes (`INSUFF_OFFLINE_BAL`, `QR_EXPIRED`, `SVC_NOT_CREATED`, `READ_TIMEOUT`, `SMRC_LOW_BAL`, `TOKEN_INVALID`, `CARD_BLOCKED`) by volume. |
-| **3** | **First-Tap `SVC_NOT_CREATED` Rate by Issuer Bank** | Shows which issuer bank's cards are missing their offline transit wallet on first metro tap. |
-| **4** | **NCMC `READ_TIMEOUT` Rate by Gate Firmware** | Compares NCMC reader timeout rates across gate firmware versions (`B-2.1`, `A-4.0`, `B-2.3`). |
-| **5** | **`INSUFF_OFFLINE_BAL` Rate: Top-Up Pending × Balance** | Crosses pending online top-ups (`Yes` / `No`) against chip balance (`Balance < Fare` vs `Balance >= Fare`). |
-| **6** | **Decline Rate by Hour (All Media vs NCMC)** | Compares hourly decline rates across the day (`06:00`–`23:00`) for all media vs NCMC taps. |
-| **7** | **Complaint Types by Keyword Count (Graph + Table)** | Groups commuter complaints by English/Hinglish keyword rules, showing counts, % share, owner, and top matched keywords. |
-
-### Data Cleaning Rules (`app/transit/ingest.py`)
-
-When you upload an `.xlsx` workbook (`POST /api/transit/upload`) or click **Reload Default SMRC Dataset** (`POST /api/transit/seed`), Felix automatically applies these cleaning steps:
-
-* **Media-type cleanup:** `NCMC Card`, `ncmc`, `RuPay NCMC`, `RuPay-NCMC`, `MCMC` → `NCMC` (plus standardizing `QR (App)`, `SMRC Card`, `Token`).
-* **Duplicate removal:** Drops duplicate `txn_id` rows (e.g., 35 duplicates removed out of 5,035 rows → **5,000 clean rows**).
-* **Date & hour parsing:** Converts `DD/MM/YYYY HH:MM` slash timestamps into ISO-8601 and extracts the tap `hour`.
-* **Vendor backfill:** Fills blank `gate_vendor` cells using the firmware prefix (`A-*` → `Vendor A`, `B-*` → `Vendor B`).
-* **Flag conversion:** Converts `Y`/`N` strings in `first_transit_tap` and `online_topup_pending` to `1`/`0` (keeping blanks as `NULL` for non-NCMC media).
-
----
-
 ## 🤖 Switching AI Models & Automatic Failover
 
 Use the **Provider** and **Model** selector in the header (or `POST /api/config/model`) to switch models at any time:
