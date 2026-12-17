@@ -1,12 +1,24 @@
-# Felix — Transit Decline Analyst (SMRC Metro NCMC)
+# Felix — Transit & NCMC Decline Analyst (SMRC Metro)
 
 [![Status](https://img.shields.io/badge/Status-Live_Demo-00C853?style=flat-square)](https://felix-payments-agent.onrender.com/)
 [![Interface](https://img.shields.io/badge/Interface-Web_%7C_Slack_%7C_Teams-4A154B?style=flat-square)](https://payments-team-central.slack.com/archives/C0CGRRPPD99)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](LICENSE)
 
-> **Felix is an AI operations assistant built for metro transit teams. When NCMC (RuPay transit card) or fare-gate taps fail, teams ask Felix why in the Web Console, Slack, or Microsoft Teams. Felix cleans raw gate exports, runs real SQL checks on live tap records, finds the exact cause in seconds, and drafts a fix for human approval.**
+> **Felix is an AI operations and incident analyst for Metro Transit (SMRC NCMC) and payment decline diagnostics. When fare-gate taps fail at metro stations, teams ask Felix why in the Web Console, Slack, or Microsoft Teams. Felix cleans raw gate exports, runs deterministic SQL checks on live tap records, pinpoints root causes across gate firmware, issuer banks, and pending top-ups in seconds, and drafts fixes for human approval.**
 
 [🌐 Open Live Web App](https://felix-payments-agent.onrender.com/) &nbsp;•&nbsp; [💬 Test in Slack (`#payments-incidents`)](https://payments-team-central.slack.com/archives/C0CGRRPPD99)
+
+---
+
+## 🚇 Transit Use Case: SMRC Metro NCMC Adoption & Gate Reliability
+
+Sagar Metro Rail Corporation (SMRC) wants to grow **NCMC (RuPay transit card)** share from **12.28% (baseline) → 15% → 30%** of successful metro rides and pass the **95% NCMC gate success rate** threshold before launching a full commuter campaign.
+
+Today, **22.55% of NCMC taps fail** at the gates (vs **1.72%** across QR, SMRC Cards, and Tokens), blocking campaign launch. Felix solves this end-to-end for every transit team:
+* **Metro Ops & AFC Engineers:** Spot faulty gate firmware (`READ_TIMEOUT` spikes), compare hourly peak vs off-peak drops, and draft governed vendor defect tickets.
+* **Station Counter Staff:** Look up a card's last 4 characters to get a plain-English verdict, English/Hindi commuter scripts, escalation SLAs, and approval-locked counter actions.
+* **Commuters:** Chat in English, Hindi, or Hinglish via the mobile-style Commuter Assistant (`get_card_status`, `lookup_decline_code`, `raise_case`).
+* **Issuer Banks & Leadership:** Track bank-level first-tap activation failures (`SVC_NOT_CREATED`), route commuter complaints, and generate an A4-printable weekly **MD Scorecard** (`/transit/scorecard`).
 
 ---
 
