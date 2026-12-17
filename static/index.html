@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Felix — Transit Decline Analyst (SMRC NCMC)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=transit9">
+  <link rel="stylesheet" href="/static/styles.css?v=transit10">
   <!-- Chart.js for data visualization -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -1703,14 +1703,15 @@
               </div>
               <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
                 <select id="complaints-filter-theme" style="padding: 6px 10px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 0.82rem;">
-                  <option value="">All themes</option>
-                  <option value="top_up_not_reflected">top_up_not_reflected</option>
-                  <option value="first_use_not_activated">first_use_not_activated</option>
-                  <option value="card_not_read">card_not_read</option>
-                  <option value="refund_or_double_deduction">refund_or_double_deduction</option>
-                  <option value="staff_awareness">staff_awareness</option>
-                  <option value="qr_or_token">qr_or_token</option>
-                  <option value="other">other</option>
+                  <option value="">All complaint types</option>
+                  <option value="top_up_not_reflected">Top-up not reflected / low balance</option>
+                  <option value="first_use_not_activated">First use / wallet not activated</option>
+                  <option value="card_not_read">Card not read / slow reader / retaps</option>
+                  <option value="qr_or_token">QR / app issues</option>
+                  <option value="staff_awareness">Staff / info / signage / helpline</option>
+                  <option value="refund_or_double_deduction">Fare deduction / refund</option>
+                  <option value="non_gate_feature_request">Non-gate / feature request</option>
+                  <option value="positive_feedback">Positive feedback</option>
                 </select>
                 <select id="complaints-filter-owner" style="padding: 6px 10px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 0.82rem;">
                   <option value="">All owners</option>
@@ -1811,6 +1812,6 @@ Loading logs...
     </div>
   </div>
 
-  <script src="/static/app.js?v=transit9"></script>
+  <script src="/static/app.js?v=transit10"></script>
 </body>
 </html>

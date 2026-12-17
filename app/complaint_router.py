@@ -37,11 +37,14 @@ CANONICAL_BANKS = (
 )
 
 REFERENCE_EXPECTED_COUNTS: Dict[str, int] = {
-    "top_up_not_reflected": 26,
-    "first_use_not_activated": 22,
+    "top_up_not_reflected": 24,
+    "first_use_not_activated": 20,
     "card_not_read": 16,
+    "qr_or_token": 10,
+    "staff_awareness": 8,
     "refund_or_double_deduction": 7,
-    "staff_awareness": 18,
+    "non_gate_feature_request": 3,
+    "positive_feedback": 2,
 }
 
 

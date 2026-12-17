@@ -6,38 +6,53 @@ THEME_OWNER_MAP: Dict[str, str] = {
     "top_up_not_reflected": "Issuer bank",
     "first_use_not_activated": "Issuer bank",
     "card_not_read": "AFC vendor",
-    "refund_or_double_deduction": "SMRC finance",
-    "staff_awareness": "SMRC station ops",
     "qr_or_token": "SMRC app",
+    "staff_awareness": "SMRC station ops",
+    "refund_or_double_deduction": "SMRC finance",
+    "non_gate_feature_request": "SMRC customer care",
+    "positive_feedback": "SMRC customer care",
     "other": "SMRC customer care",
 }
 
 THEME_LABELS: Dict[str, str] = {
-    "top_up_not_reflected": "Top-Up Not Reflected",
-    "first_use_not_activated": "First Use Not Activated",
-    "card_not_read": "Card Not Read / Slow Gate",
-    "refund_or_double_deduction": "Refund / Double Deduction",
-    "staff_awareness": "Staff Awareness & Signage",
-    "qr_or_token": "QR / App / Token Issue",
-    "other": "Other / General",
+    "top_up_not_reflected": "Top-up not reflected / low balance",
+    "first_use_not_activated": "First use / wallet not activated",
+    "card_not_read": "Card not read / slow reader / retaps",
+    "qr_or_token": "QR / app issues",
+    "staff_awareness": "Staff / info / signage / helpline",
+    "refund_or_double_deduction": "Fare deduction / refund",
+    "non_gate_feature_request": "Non-gate / feature request",
+    "positive_feedback": "Positive feedback",
+    "other": "Other / general",
 }
 
 ALLOWED_THEMES: Tuple[str, ...] = tuple(THEME_OWNER_MAP.keys())
 
 COMPLAINT_KEYWORD_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     (
-        "qr_or_token",
-        ("qr", "app login otp", "otp takes too long", "token"),
+        "positive_feedback",
+        ("worked smoothly", "good job", "much faster than queueing"),
     ),
     (
-        "refund_or_double_deduction",
+        "non_gate_feature_request",
+        ("lift at", "parking payment", "trip history", "add a feature"),
+    ),
+    (
+        "first_use_not_activated",
         (
-            "refund",
-            "deducted twice",
-            "two deductions",
-            "charged maximum fare",
-            "balance still reduced",
-            "amount deducted but gate did not open",
+            "brand new",
+            "never used",
+            "naya card",
+            "pehli baar",
+            "first day",
+            "very first try",
+            "on day one",
+            "received card last week",
+            "separate registration",
+            "activate the metro wallet",
+            "service not available",
+            "first time at",
+            "counter to 'activate'",
         ),
     ),
     (
@@ -45,14 +60,10 @@ COMPLAINT_KEYWORD_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         (
             "nobody knew",
             "no clue",
-            "no idea",
             "help desk",
             "security guard",
             "helpline",
             "no signage",
-            "where is this written",
-            "nobody told me",
-            "customer care room, which was closed",
         ),
     ),
     (
@@ -76,21 +87,14 @@ COMPLAINT_KEYWORD_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "first_use_not_activated",
+        "refund_or_double_deduction",
         (
-            "brand new",
-            "never used",
-            "naya card",
-            "pehli baar",
-            "first day",
-            "very first try",
-            "on day one",
-            "received card last week",
-            "separate registration",
-            "activate the metro wallet",
-            "service not available",
-            "first time at",
-            "counter to 'activate'",
+            "refund",
+            "deducted twice",
+            "two deductions",
+            "charged maximum fare",
+            "balance still reduced",
+            "amount deducted but gate did not open",
         ),
     ),
     (
@@ -107,6 +111,14 @@ COMPLAINT_KEYWORD_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "reject my card randomly",
             "readers",
         ),
+    ),
+    (
+        "qr_or_token",
+        ("qr", "app login otp", "otp takes too long", "token"),
+    ),
+    (
+        "staff_awareness",
+        ("no idea", "where is this written", "nobody told me", "customer care room, which was closed"),
     ),
 )
 

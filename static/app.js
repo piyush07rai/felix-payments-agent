@@ -976,12 +976,14 @@ function renderCharts(chartsData) {
     if (chartTopComplaintKeywords) chartTopComplaintKeywords.destroy();
     const themeColors = {
       top_up_not_reflected: "#2563eb",
-      qr_or_token: "#0ea5e9",
-      card_not_read: "#dc2626",
       first_use_not_activated: "#f59e0b",
+      card_not_read: "#dc2626",
+      qr_or_token: "#0ea5e9",
       staff_awareness: "#7c3aed",
-      refund_or_double_deduction: "#10b981",
-      other: "#64748b",
+      refund_or_double_deduction: "#ec4899",
+      non_gate_feature_request: "#64748b",
+      positive_feedback: "#10b981",
+      other: "#94a3b8",
     };
     chartTopComplaintKeywords = new Chart(kwCtx, {
       type: "bar",
@@ -3701,6 +3703,18 @@ function initCommuterAssistant() {
 
 function _themeChipHtml(theme) {
   const t = theme || "unclassified";
+  const labels = {
+    top_up_not_reflected: "Top-up not reflected / low balance",
+    first_use_not_activated: "First use / wallet not activated",
+    card_not_read: "Card not read / slow reader / retaps",
+    qr_or_token: "QR / app issues",
+    staff_awareness: "Staff / info / signage / helpline",
+    refund_or_double_deduction: "Fare deduction / refund",
+    non_gate_feature_request: "Non-gate / feature request",
+    positive_feedback: "Positive feedback",
+    other: "Other / general",
+    unclassified: "Unclassified",
+  };
   const palette = {
     top_up_not_reflected: { bg: "#fef3c7", fg: "#92400e" },
     first_use_not_activated: { bg: "#fee2e2", fg: "#991b1b" },
@@ -3708,11 +3722,14 @@ function _themeChipHtml(theme) {
     refund_or_double_deduction: { bg: "#ede9fe", fg: "#5b21b6" },
     staff_awareness: { bg: "#e0f2fe", fg: "#075985" },
     qr_or_token: { bg: "#dcfce7", fg: "#166534" },
+    non_gate_feature_request: { bg: "#f1f5f9", fg: "#334155" },
+    positive_feedback: { bg: "#d1fae5", fg: "#065f46" },
     other: { bg: "#f1f5f9", fg: "#475569" },
     unclassified: { bg: "#f1f5f9", fg: "#64748b" },
   };
   const c = palette[t] || palette.other;
-  return `<span style="display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; background: ${c.bg}; color: ${c.fg};">${escapeHtml(t)}</span>`;
+  const label = labels[t] || t;
+  return `<span style="display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; background: ${c.bg}; color: ${c.fg};">${escapeHtml(label)}</span>`;
 }
 
 function initBanksAndComplaints() {

@@ -113,8 +113,14 @@ class TestTransitOverviewAnalytics(unittest.TestCase):
         self.assertEqual(sum(c["count"] for c in comp_kw), 90)
         self.assertEqual(comp_kw[0]["count"], max(c["count"] for c in comp_kw))
         by_theme = {c["theme"]: c for c in comp_kw}
-        self.assertEqual(by_theme["top_up_not_reflected"]["count"], 20)
-        self.assertEqual(by_theme["qr_or_token"]["count"], 18)
+        self.assertEqual(by_theme["top_up_not_reflected"]["count"], 24)
+        self.assertEqual(by_theme["first_use_not_activated"]["count"], 20)
+        self.assertEqual(by_theme["card_not_read"]["count"], 16)
+        self.assertEqual(by_theme["qr_or_token"]["count"], 10)
+        self.assertEqual(by_theme["staff_awareness"]["count"], 8)
+        self.assertEqual(by_theme["refund_or_double_deduction"]["count"], 7)
+        self.assertEqual(by_theme["non_gate_feature_request"]["count"], 3)
+        self.assertEqual(by_theme["positive_feedback"]["count"], 2)
         self.assertGreater(len(by_theme["top_up_not_reflected"]["top_keywords"]), 0)
 
         top_kws = charts["top_complaint_keywords"]
