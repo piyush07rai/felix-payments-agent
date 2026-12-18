@@ -171,9 +171,18 @@ def _classify_batch_with_llm(rows: List[Dict[str, Any]]) -> Optional[List[Dict[s
     provider = analyst_agent.provider
     if provider == "fallback":
         return None
+    from app.privacy import PrivacyVault
+
     stations = list(_get_canonical_stations())
     banks = list(_get_canonical_banks())
-    payload_rows = [{"complaint_id": r["complaint_id"], "text": r["text"]} for r in rows]
+    vault = PrivacyVault(session_id="complaint_classification")
+    payload_rows = [
+        {
+            "complaint_id": r["complaint_id"],
+            "text": vault.tokenize_text(r["text"], source="complaint_classification"),
+        }
+        for r in rows
+    ]
     prompt = (
         "Classify every SMRC metro commuter complaint below into exactly one theme from "
         f"{list(ALLOWED_THEMES)}. Extract `station` (only one of {stations} if named in text, else null) "

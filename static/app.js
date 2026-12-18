@@ -1978,6 +1978,7 @@ function formatBytes(bytes) {
 function initPrivacyShield() {
   const sampleTxnBtn = document.getElementById("privacy-sample-txn-btn");
   const sampleCardBtn = document.getElementById("privacy-sample-card-btn");
+  const sampleIndianBtn = document.getElementById("privacy-sample-indian-btn");
   const sampleDenyBtn = document.getElementById("privacy-sample-deny-btn");
   const testInput = document.getElementById("privacy-test-input");
   const runBtn = document.getElementById("privacy-test-run-btn");
@@ -1992,6 +1993,12 @@ function initPrivacyShield() {
   if (sampleCardBtn && testInput) {
     sampleCardBtn.addEventListener("click", () => {
       testInput.value = "Can you check why customer john.doe@enterprise.com with card 4111 1111 1111 1111 had failure on txn bd3aa0d0-2cf7-46f0-a2b6-8a498a8eb49b?";
+    });
+  }
+
+  if (sampleIndianBtn && testInput) {
+    sampleIndianBtn.addEventListener("click", () => {
+      testInput.value = "Commuter Rahul Sharma (+91 98765 43210, PAN ABCDE1234F, UPI rahul@okicici) reported NCMC card XXXX52D0 failed at Sagar Central.";
     });
   }
 
@@ -2044,12 +2051,31 @@ function initPrivacyShield() {
 
 function renderSimulationResults(data) {
   const container = document.getElementById("privacy-sim-results");
+  const denyAlert = document.getElementById("sim-deny-alert");
+  const engineMeta = document.getElementById("sim-engine-meta");
   const rawBox = document.getElementById("sim-raw-input");
   const sanitizedBox = document.getElementById("sim-sanitized-output");
   const rehydratedBox = document.getElementById("sim-rehydrated-output");
   const mappingTbody = document.getElementById("sim-mapping-tbody");
 
   if (!container || !rawBox || !sanitizedBox || !rehydratedBox) return;
+
+  if (denyAlert) {
+    if (data.deny_list_blocked) {
+      denyAlert.style.display = "block";
+      denyAlert.textContent = data.deny_list_error || "Security Policy Violation: Blocked restricted PII columns.";
+    } else {
+      denyAlert.style.display = "none";
+      denyAlert.textContent = "";
+    }
+  }
+
+  if (engineMeta) {
+    const engineLabel = data.presidio_available
+      ? "Microsoft Presidio (en_core_web_sm + Custom Recognizers)"
+      : "Hardened Regex Fallback Engine";
+    engineMeta.textContent = `Active PII Engine: ${engineLabel}`;
+  }
 
   rawBox.textContent = data.original_text || "";
   sanitizedBox.textContent = data.sanitized_for_llm || "";
@@ -2081,12 +2107,19 @@ async function fetchPrivacyData() {
     if (statusResp.ok) {
       const s = await statusResp.json();
       const countEl = document.getElementById("privacy-total-scrubbed");
-      if (countEl && s.total_global_scrub_events !== undefined) {
-        countEl.textContent = s.total_global_scrub_events;
+      const totalScrubbed = s.total_global_scrub_events ?? s.total_tokens_issued;
+      if (countEl && totalScrubbed !== undefined) {
+        countEl.textContent = totalScrubbed;
       }
       const denyEl = document.getElementById("privacy-deny-count");
       if (denyEl && s.forbidden_columns) {
         denyEl.textContent = `${s.forbidden_columns.length} Columns`;
+      }
+      const engineBadge = document.getElementById("privacy-engine-badge");
+      if (engineBadge) {
+        engineBadge.textContent = s.presidio_available
+          ? `Engine: Microsoft Presidio (${s.spacy_model || "en_core_web_sm"})`
+          : "Engine: Hardened Regex Fallback";
       }
     }
 

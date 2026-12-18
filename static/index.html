@@ -813,12 +813,12 @@
           <div class="kpi-card" style="border-left: 4px solid #10b981;">
             <span class="kpi-label">Shield Enforcement</span>
             <span class="kpi-value" style="color: #10b981; font-size: 1.35rem;">ACTIVE & ENFORCED</span>
-            <span class="kpi-sub">Local VPC Vault Active</span>
+            <span class="kpi-sub" id="privacy-engine-badge">Presidio + Local Vault</span>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">Deny-List Columns</span>
-            <span class="kpi-value" id="privacy-deny-count">17 Columns</span>
-            <span class="kpi-sub">Strictly blocked (CVV, Passwords, PINs)</span>
+            <span class="kpi-value" id="privacy-deny-count">18 Columns</span>
+            <span class="kpi-sub">Strictly blocked (CVV, PAN, PINs, card_ref)</span>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">Entities Scrubbed</span>
@@ -881,6 +881,7 @@
           <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
             <button type="button" class="btn btn-sm btn-outline-primary" id="privacy-sample-txn-btn">Sample: Real Transaction UUID</button>
             <button type="button" class="btn btn-sm btn-outline-primary" id="privacy-sample-card-btn">Sample: Card + Email + Txn</button>
+            <button type="button" class="btn btn-sm btn-outline-primary" id="privacy-sample-indian-btn">Sample: Person + Phone + PAN/UPI</button>
             <button type="button" class="btn btn-sm btn-outline-primary" id="privacy-sample-deny-btn">Sample: Blocked Deny-List Query</button>
           </div>
 
@@ -896,6 +897,8 @@
 
           <!-- Simulation Results -->
           <div id="privacy-sim-results" style="display: none; margin-top: 20px;">
+            <div id="sim-deny-alert" style="display: none; margin-bottom: 14px; padding: 12px 14px; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 0.85rem; font-weight: 600;"></div>
+            <div id="sim-engine-meta" style="margin-bottom: 10px; font-size: 0.8rem; color: var(--text-secondary);"></div>
             <div class="sim-grid">
               <div class="sim-card">
                 <span class="sim-card-header in-color">1. Inbound User Prompt</span>
@@ -1802,6 +1805,6 @@ Loading logs...
     </div>
   </div>
 
-  <script src="/static/app.js?v=transit11"></script>
+  <script src="/static/app.js?v=transit12"></script>
 </body>
 </html>

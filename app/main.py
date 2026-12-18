@@ -918,24 +918,34 @@ async def test_privacy_decoupling(req: PrivacyTestRequest):
 
     Shows:
     1. Raw user input.
-    2. Sanitized text passed to the LLM (Zero-PII).
-    3. Allocated surrogate tokens.
-    4. Rehydrated output returned to the human user.
+    2. Deny-list policy check for restricted raw PII columns.
+    3. Sanitized text passed to the LLM (Zero-PII via Presidio / fallback).
+    4. Allocated surrogate tokens & detected entity breakdown.
+    5. Rehydrated output returned to the human user.
     """
     sample_text = req.text.strip()
     if not sample_text:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Text field cannot be empty.")
 
+    from app.privacy import get_engine_info
+
     test_vault = PrivacyVault(session_id="diagnostic_test")
+    deny_blocked, deny_error = test_vault.check_deny_list(sample_text)
     sanitized_prompt = test_vault.tokenize_text(sample_text, source="diagnostic_test")
     rehydrated_text = test_vault.rehydrate_text(sanitized_prompt)
+    engine_info = get_engine_info()
 
     return {
         "success": True,
         "original_text": sample_text,
+        "deny_list_blocked": deny_blocked,
+        "deny_list_error": deny_error,
+        "engine": engine_info.get("engine", "regex_fallback"),
+        "presidio_available": engine_info.get("presidio_available", False),
         "sanitized_for_llm": sanitized_prompt,
         "rehydrated_for_user": rehydrated_text,
         "tokens_created": test_vault.counters,
+        "entities_detected": dict(test_vault.counters),
         "token_mapping": test_vault.token_to_real,
         "audit_records": test_vault.audit_log,
         "shield_active": True
